@@ -351,9 +351,13 @@ impl Config {
         {
             None | Some("callback") => CompletionMode::Callback,
             Some("event") => CompletionMode::Event,
-            Some(interval) => CompletionMode::Poll(Duration::from_micros(
-                interval.parse().map_err(|_| Error::Range)?,
-            )),
+            Some(interval) => {
+                let (initial, maximum) = interval.split_once(':').unwrap_or((interval, interval));
+                CompletionMode::Query {
+                    initial: Duration::from_micros(initial.parse().map_err(|_| Error::Range)?),
+                    maximum: Duration::from_micros(maximum.parse().map_err(|_| Error::Range)?),
+                }
+            }
         };
         if chunk == 0 || capacity == 0 || slots == 0 || rounds == 0 || args.next().is_some() {
             return Err(Error::Range);

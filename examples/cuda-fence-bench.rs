@@ -44,6 +44,13 @@ fn percentile(values: &mut [Duration], numerator: usize) -> Result<f64> {
     Ok(values.get(index).ok_or(Error::Range)?.as_secs_f64() * 1e6)
 }
 
+const fn query(initial: u64, maximum: u64) -> CompletionMode {
+    CompletionMode::Query {
+        initial: Duration::from_micros(initial),
+        maximum: Duration::from_micros(maximum),
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let rounds: usize = args
@@ -60,9 +67,11 @@ fn main() -> Result<()> {
     for (name, mode) in [
         ("callback", CompletionMode::Callback),
         ("event", CompletionMode::Event),
-        ("poll10", CompletionMode::Poll(Duration::from_micros(10))),
-        ("poll50", CompletionMode::Poll(Duration::from_micros(50))),
-        ("poll200", CompletionMode::Poll(Duration::from_micros(200))),
+        ("poll10", query(10, 10)),
+        ("poll50", query(50, 50)),
+        ("poll200", query(200, 200)),
+        ("adaptive200", query(10, 200)),
+        ("adaptive1000", query(10, 1000)),
     ] {
         let device = Device::open(
             Limits {

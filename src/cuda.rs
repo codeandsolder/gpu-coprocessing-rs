@@ -252,8 +252,14 @@ pub enum CompletionMode {
     Callback,
     /// Blocking CUDA event synchronization on the dedicated fence waiter.
     Event,
-    /// Query the event with a bounded nonzero sleep between queries.
-    Poll(Duration),
+    /// Query the event with bounded exponential backoff. Equal initial and
+    /// maximum intervals select a fixed query cadence.
+    Query {
+        /// First sleep following an incomplete query; nonzero.
+        initial: Duration,
+        /// Maximum sleep between queries; at least the initial interval.
+        maximum: Duration,
+    },
 }
 
 struct Fence {
@@ -276,14 +282,21 @@ impl Fence {
             // SAFETY: the retained event is recorded on the owning stream;
             // this thread holds the current retained context.
             CompletionMode::Event => check(unsafe { (self.api.event_sync)(self.event) }),
-            CompletionMode::Poll(interval) => loop {
-                // SAFETY: retained recorded event and current context.
-                match unsafe { (self.api.event_query)(self.event) } {
-                    0 => return Ok(()),
-                    CUDA_ERROR_NOT_READY => std::thread::sleep(interval),
-                    status => return check(status),
+            CompletionMode::Query { initial, maximum } => self.wait_query(initial, maximum),
+        }
+    }
+
+    fn wait_query(&self, mut interval: Duration, maximum: Duration) -> Result<()> {
+        loop {
+            // SAFETY: retained recorded event and current context.
+            match unsafe { (self.api.event_query)(self.event) } {
+                0 => return Ok(()),
+                CUDA_ERROR_NOT_READY => {
+                    std::thread::sleep(interval);
+                    interval = interval.saturating_mul(2).min(maximum);
                 }
-            },
+                status => return check(status),
+            }
         }
     }
 
@@ -512,9 +525,10 @@ impl Cuda {
 
     /// Open with an explicitly selected native fence wait strategy.
     /// # Errors
-    /// Returns initialization failures or a zero poll interval.
+    /// Returns initialization failures or invalid query intervals.
     pub fn open_with_completion(ordinal: u32, completion: CompletionMode) -> Result<Self> {
-        if matches!(completion, CompletionMode::Poll(interval) if interval.is_zero()) {
+        if matches!(completion, CompletionMode::Query { initial, maximum } if initial.is_zero() || initial > maximum)
+        {
             return Err(Error::Range);
         }
         let api = Arc::new(Api::load()?);
