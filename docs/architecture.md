@@ -47,22 +47,28 @@ barriers. Up to Limits.streams asynchronous slots share the same memory
 budget. The owner submits transfers and native work; fixed per-slot waiters
 only sleep on a reserved fence/event, then send completion to the owner.
 If a single status query establishes completion already, retirement is
-inline. No polling loop, thread-per-frame, or per-operation GPU context.
+inline. Normal completion is notification-driven, with no busy polling,
+thread-per-frame, or per-operation GPU context.
 Admission covers queued plus running operations, including pending fences.
 Release commands bypass admission but not dependencies.
 
 CUDA: one retained primary context with nonblocking streams and reusable
-blocking events. CUDA transfer descriptors retain exact host/device byte
-ranges. CUDA waiters make the same retained context current while waiting.
+event-checked host notifications. CUDA transfer descriptors retain exact
+host/device byte ranges and coalesce adjacent ranges within one allocation.
+CUDA waiters make the retained context current while waiting on a condition
+variable. A low-frequency error probe handles device loss, which can suppress
+host callbacks. Callback cells are retained per slot through drain; uncertain
+quiescence quarantines them with the native owner.
 
 Vulkan: Vulkan 1.2 timeline semaphore feature required. Multiple distinct
 queues from one compute family (up to hardware count; slots can share a
 queue). Each slot retains its own command buffer, fence and timeline.
-Every allocation tracks the last successfully submitted semaphore/value.
-Native record takes the complete allocation access set, waits on each
-distinct previous timeline at its maximum required value, signals its own
-monotonic value and publishes those dependency records only after submission
-succeeds. GPU memory dependencies are required even when the CPU has
+Every allocation tracks the last recorded semaphore/value. Within one
+outer runtime command, records append to the same command buffer, merge
+prior timeline dependencies and skip its own future signal. Broad device
+barriers order transfer/compute stages. The outer seal submits and signals
+one timeline value; failed submissions poison the owner before reuse.
+GPU memory dependencies are required even when the CPU has
 observed the preceding fence. A host-read barrier makes coherent mapped
 memory visible before the fence; queue submission handles host writes.
 See [Vulkan synchronization specification](https://docs.vulkan.org/spec/latest/chapters/synchronization.html).
@@ -84,8 +90,9 @@ validates the complete allocation access set, uploads the exact host
 regions, executes the native operation and schedules exact readback
 regions under one runtime completion. Input ownership is returned even
 on rejection; the output lease becomes visible only after completion.
-CUDA can use the same stream for the complete chain. Vulkan currently
-synchronizes internally between recorded batches. No application-specific
+CUDA uses the same stream for the complete chain. Vulkan accumulates
+stages in a single native command buffer with device memory barriers
+and merges timeline dependencies before one final queue submission. No application-specific
 codec or framing knowledge is needed in the scheduler.
 
 The separate nvCOMP adapter uses four pooled allocations per arena:
@@ -94,8 +101,13 @@ device-only vendor scratch. Select workload-specific workspace sizes
 and query bounds on the selected CUDA context. No proprietary code
 is bundled. Compression uses fused upload/codec/status readback, then
 exact output DMA; trusted decoding also includes all output regions
-in the first chain. Independent arenas overlap through the runtime.
-The public input lease allows direct caller IO into pinned/shared memory.
+in the first chain. Plain inputs and known-length decode outputs are
+densely packed at the required alignment; compressed decode inputs are
+packed too. These ranges use contiguous DMA plus bounded metadata.
+Encode retains bounded output slots and exact scatter DMA; GPU
+compaction is a separately measured policy choice. Independent arenas
+overlap through the runtime. Both encode and trusted decode expose
+input leases for direct caller IO into pinned/shared memory.
 
 ## Development priorities
 

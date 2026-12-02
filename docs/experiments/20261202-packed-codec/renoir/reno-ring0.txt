@@ -1,0 +1,33 @@
+gpu: AMD Radeon Graphics (RADV RENOIR)
+driver: radv Mesa 26.3.1-arch3.4
+vulkan: 1.4.363
+compute units: 7, simds per unit 4, waves per simd 10, wave size 64
+vector registers: 256 per simd, 4 to 256 per wave in steps of 4
+subgroup: 64, native
+pipelines: 2, runs padded by 4608 bytes
+compiler Driver pipeline hash: 14417729677211806044
+compiler SGPRs: 112
+compiler VGPRs: 48
+compiler Spilled SGPRs: 1
+compiler Spilled VGPRs: 0
+compiler Code size: 35672
+compiler LDS size: 2560
+compiler Scratch size: 0
+compiler Subgroups per SIMD: 5
+compiler Combined inputs: 0
+compiler Combined outputs: 0
+compiler Hash: 762067625
+compiler Instructions: 6790
+compiler Copies: 1255
+compiler Branches: 488
+compiler Latency: 9179
+compiler Inverse Throughput: 2245
+compiler VMEM Clause: 225
+compiler SMEM Clause: 3
+compiler Pre-Sched SGPRs: 107
+compiler Pre-Sched VGPRs: 40
+compiler VALU: 3317
+compiler SALU: 2251
+compiler VMEM: 289
+compiler SMEM: 3
+compiler VOPD: 0

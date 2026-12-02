@@ -1,0 +1,5 @@
+[bench] AMD Radeon Graphics (RADV RENOIR), radv Mesa 26.3.1-arch3.4, khronos layer off
+[bench] cas-l1                     384 tiles    25.2 MB  cpu    220.0 ms  vkdeflate  14.19 ms    1.8 GB/s ok
+[bench] cas-l6                     384 tiles    25.2 MB  cpu    235.6 ms  vkdeflate  12.95 ms    1.9 GB/s ok
+[bench] 2 rows written to results/reno-root8.csv
+[bench] device and compiler report written to results/reno-root8.txt

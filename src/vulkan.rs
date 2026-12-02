@@ -320,6 +320,8 @@ struct Slot {
     timeline: vk::Semaphore,
     value: u64,
     pending: bool,
+    recording: bool,
+    dependencies: HashMap<vk::Semaphore, u64>,
 }
 
 impl Slot {
@@ -332,6 +334,8 @@ impl Slot {
             timeline: vk::Semaphore::null(),
             value: 0,
             pending: false,
+            recording: false,
+            dependencies: HashMap::new(),
         };
         let device = &slot.owner.device;
         // SAFETY: valid device and family; slot owns every created handle.
@@ -537,57 +541,88 @@ impl Vulkan {
         allocations: &[&Allocation],
         commands: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
-        // SAFETY: owning lane; ordered work must finish before reuse.
-        unsafe { self.finish() }?;
         let d = &self.owner.device;
-        let queue = *self
-            .queues
-            .get(self.selected % self.queues.len())
-            .ok_or(Error::Range)?;
         let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
+        if slot.pending {
+            return Err(Error::Busy);
+        }
         let cmd = slot.command;
         let next = slot.value.checked_add(1).ok_or(Error::Range)?;
-        let mut dependencies = HashMap::<vk::Semaphore, u64>::new();
-        for allocation in allocations {
-            if let Some(last) = allocation.last.get() {
-                dependencies
-                    .entry(last.semaphore)
-                    .and_modify(|value| *value = (*value).max(last.value))
-                    .or_insert(last.value);
-            }
-        }
-        let (wait_semaphores, wait_values): (Vec<_>, Vec<_>) = dependencies.into_iter().unzip();
-        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
-        let signals = [slot.timeline];
-        let signal_values = [next];
-        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&wait_values)
-            .signal_semaphore_values(&signal_values);
-        // SAFETY: owning lane, previous submission completed, valid command
-        // pool and fence. Broad barriers cover host/transfer/compute accesses.
+        // SAFETY: the scheduler reserves this slot until its previous fence
+        // retires. Only reset/begin once for the complete outer submission.
         unsafe {
-            d.reset_fences(&[slot.fence]).map_err(driver)?;
-            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+            if !slot.recording {
+                d.reset_fences(&[slot.fence]).map_err(driver)?;
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(driver)?;
+                d.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
                 .map_err(driver)?;
-            d.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .map_err(driver)?;
+                slot.dependencies.clear();
+                slot.recording = true;
+            }
+            for allocation in allocations {
+                if let Some(last) = allocation.last.get()
+                    && (last.semaphore != slot.timeline || last.value != next)
+                {
+                    slot.dependencies
+                        .entry(last.semaphore)
+                        .and_modify(|value| *value = (*value).max(last.value))
+                        .or_insert(last.value);
+                }
+                // The runtime holds the complete access set through sealing
+                // and retirement. A second stage of this very command buffer
+                // must not wait on its own future timeline signal.
+                allocation.last.set(Some(Dependency {
+                    semaphore: slot.timeline,
+                    value: next,
+                }));
+            }
+            // Order prior recorded transfer/compute writes and host writes
+            // against this stage, without a host-observed intermediate fence.
             let before = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
             d.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &before,
                 &[],
                 &[],
             );
-            commands(d, cmd)?;
+        }
+        // A callback may return an error after recording valid commands.
+        // The runtime still seals and fences the entire partial chain.
+        commands(d, cmd)
+    }
+
+    fn submit_recorded(&mut self) -> Result<()> {
+        let d = &self.owner.device;
+        let queue = *self
+            .queues
+            .get(self.selected % self.queues.len())
+            .ok_or(Error::Range)?;
+        let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
+        if !slot.recording {
+            return Ok(());
+        }
+        let next = slot.value.checked_add(1).ok_or(Error::Range)?;
+        let cmd = slot.command;
+        let (wait_semaphores, wait_values): (Vec<_>, Vec<_>) = slot.dependencies.drain().unzip();
+        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
+        let signals = [slot.timeline];
+        let signal_values = [next];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
+        // SAFETY: selected slot exclusively owns its recording, fence and
+        // queue submission. Every recorded allocation is leased by the runtime.
+        unsafe {
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -601,6 +636,7 @@ impl Vulkan {
                 &[],
             );
             d.end_command_buffer(cmd).map_err(driver)?;
+            slot.recording = false;
             let buffers = [cmd];
             d.queue_submit(
                 queue,
@@ -613,15 +649,9 @@ impl Vulkan {
                 slot.fence,
             )
             .map_err(driver)?;
-            slot.pending = true;
-            slot.value = next;
-            for allocation in allocations {
-                allocation.last.set(Some(Dependency {
-                    semaphore: slot.timeline,
-                    value: next,
-                }));
-            }
         }
+        slot.pending = true;
+        slot.value = next;
         Ok(())
     }
 
@@ -825,12 +855,19 @@ unsafe impl Backend for Vulkan {
                 };
                 let offset = u64::try_from(region.offset).map_err(|_| Error::Range)?;
                 let size = u64::try_from(region.len).map_err(|_| Error::Range)?;
-                copies.entry((source, destination)).or_default().push(
-                    vk::BufferCopy::default()
-                        .src_offset(offset)
-                        .dst_offset(offset)
-                        .size(size),
-                );
+                let ranges = copies.entry((source, destination)).or_default();
+                if let Some(last) = ranges.last_mut()
+                    && last.src_offset.checked_add(last.size) == Some(offset)
+                {
+                    last.size = last.size.checked_add(size).ok_or(Error::Range)?;
+                } else {
+                    ranges.push(
+                        vk::BufferCopy::default()
+                            .src_offset(offset)
+                            .dst_offset(offset)
+                            .size(size),
+                    );
+                }
             }
         }
         if copies.is_empty() {
@@ -866,6 +903,7 @@ unsafe impl Backend for Vulkan {
     }
 
     unsafe fn seal(&mut self) -> Result<Option<FenceWait>> {
+        self.submit_recorded()?;
         let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
         if !slot.pending {
             return Ok(None);
@@ -905,6 +943,8 @@ unsafe impl Backend for Vulkan {
             Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
                 for slot in &mut self.slots {
                     slot.pending = false;
+                    slot.recording = false;
+                    slot.dependencies.clear();
                 }
                 Ok(())
             }
@@ -913,6 +953,7 @@ unsafe impl Backend for Vulkan {
     }
 
     unsafe fn finish(&mut self) -> Result<()> {
+        self.submit_recorded()?;
         let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
         if slot.pending {
             // SAFETY: selected slot belongs exclusively to this operation.

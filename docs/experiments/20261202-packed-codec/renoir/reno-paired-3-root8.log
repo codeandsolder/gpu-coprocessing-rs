@@ -1,0 +1,4 @@
+[gdz] gpu: AMD Radeon Graphics (RADV RENOIR), wave64
+[gdz] results/cas-l6.gdz: 9221212 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] gpu kernel 56.72 ms = 444 MB/s; upload 9.2 MB 1.53 ms, download 1.87 ms, host memcpy in 0.97 out 2.43 ms, submit to fence 60.90 ms; end to end 64.30 ms = 391 MB/s (best round)
+[gdz] gpu output matches cas24.bin byte for byte (25165824 bytes)

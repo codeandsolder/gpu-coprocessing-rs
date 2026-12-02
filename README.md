@@ -91,7 +91,7 @@ cargo build --locked --release --features hardware --example native-smoke -Z uns
 ## Current backend coverage
 
 - CUDA: dynamically load Linux CUDA driver ABI; one primary context, private
-  nonblocking streams and blocking events. Discrete allocations use pinned
+  nonblocking streams and event-checked host completion notifications. Discrete allocations use pinned
   mirrors and exact asynchronous DMA, using the versioned CUDA batch-copy
   API when available with unified addressing; integrated devices with host
   mapping use shared memory. Caller-owned registration is queried as a
@@ -112,8 +112,8 @@ The scheduler overlaps independent upload, compute and readback
 operations. Access sets are conservative at allocation granularity.
 `Device::submit_mapped_readback` consumes a host input lease, submits
 exact input DMA, native work and exact readback in one runtime command.
-CUDA chains all stages on the selected stream; Vulkan may synchronize
-internally between recorded batches. Dependent separate commands still
+CUDA chains all stages on the selected stream; Vulkan records all stages in
+one command buffer with device barriers and a final fence. Dependent separate commands still
 wait for host-observed fences. `Limits.streams` controls asynchronous
 slots (one additional control slot); peak in-flight and native queue
 count are exposed in statistics/capabilities.

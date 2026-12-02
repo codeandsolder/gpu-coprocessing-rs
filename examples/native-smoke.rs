@@ -124,6 +124,7 @@ fn vulkan_native_memory_and_import(prefer_integrated: bool, streams: usize) -> R
         check_fill(&device, &imported, 0x67)?;
     }
     check_fused(&device, vulkan_copy)?;
+    check_vulkan_chain(&device)?;
     check_pipeline(&device, vulkan_copy)?;
     drop(buffer);
     device.shutdown()
@@ -251,6 +252,38 @@ unsafe fn vulkan_copy(
             Ok(())
         })
     }
+}
+
+fn check_vulkan_chain(device: &Device<gpu_coprocessing::vulkan::Vulkan>) -> Result<()> {
+    let source = device.allocate(1 << 20, Placement::HostDevice)?.wait()?;
+    let intermediate = device.allocate(1 << 20, Placement::Device)?.wait()?;
+    let target = device.allocate(1 << 20, Placement::HostDevice)?.wait()?;
+    let mut input = device
+        .map(&[Region::whole(&source)], HostAccess::Overwrite)?
+        .wait()?;
+    input.bytes_mut(0)?.fill(119);
+    // SAFETY: all three buffers are leased. The second record reads the
+    // first record's device-only output; it requires a GPU-side dependency,
+    // not a separate host-observed completion.
+    let ((), readback) = unsafe {
+        device.submit_mapped_readback(
+            input,
+            &[source, intermediate, target.clone()],
+            &[Region::whole(&target)],
+            |gpu, buffers| {
+                let [source, intermediate, target] = buffers else {
+                    return Err(Error::Range);
+                };
+                vulkan_copy(gpu, &[*source, *intermediate])?;
+                vulkan_copy(gpu, &[*intermediate, *target])
+            },
+        )
+    }?
+    .wait()?;
+    if !readback.bytes(0)?.iter().all(|&b| b == 119) {
+        return Err(Error::Driver("multi-record native chain mismatch".into()));
+    }
+    readback.release()?.wait()
 }
 
 fn check_fused<B: gpu_coprocessing::Backend>(

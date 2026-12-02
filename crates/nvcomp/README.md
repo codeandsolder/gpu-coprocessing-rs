@@ -42,12 +42,17 @@ multiple independent arenas to amortize launch and scratch costs. The
 prepared input lease exposes exact pinned/shared slices directly, so
 callers can perform asynchronous disk/network IO without a separate
 user-space staging allocation. A synchronous fill convenience method
-is also available. Compression uses one upload/codec/status-readback
-submission, then downloads exactly the encoded frame lengths. Trusted
-decompression includes all known-length output regions in the same
+is also available. Trusted decode has its own explicitly unsafe input
+preparation method with the same direct-IO capability.
+
+Inputs are packed into a contiguous aligned prefix, with only required
+alignment padding. Compression uses one upload/codec/status-readback
+submission, then downloads exactly the encoded frame lengths from
+bounded output slots. Trusted decompression packs both input and output,
+so all known output bytes and metadata can be returned by the first
 submission. Output borrows the arena and exposes exact host slices;
 dropping it returns the read mapping to the runtime. No padded-slot
-transfers, per-frame native allocation, or polling loops are required.
+transfers or per-frame native allocation are required.
 
 The adapter produces independent standard Zstd frames, not a CAS-specific
 envelope. Wire framing, raw fallback selection, digest, queuing and
