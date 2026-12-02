@@ -336,6 +336,7 @@ impl Config {
         {
             None | Some("scatter") => EncodingOutput::Scatter,
             Some("compact") => EncodingOutput::Compact,
+            Some("mapped") => EncodingOutput::Mapped,
             _ => return Err(Error::Range),
         };
         if chunk == 0 || capacity == 0 || slots == 0 || rounds == 0 || args.next().is_some() {

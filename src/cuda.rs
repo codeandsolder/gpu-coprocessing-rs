@@ -370,6 +370,7 @@ pub struct Cuda {
     stream: Handle,
     event: Handle,
     shared: bool,
+    host_mapping: bool,
     host_import: bool,
     unified_addressing: bool,
 }
@@ -505,6 +506,7 @@ impl Cuda {
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
             shared: integrated != 0 && mapping != 0,
+            host_mapping: mapping != 0,
             host_import: host_import != 0,
             unified_addressing: unified_addressing != 0,
         };
@@ -523,6 +525,25 @@ impl Cuda {
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn shared_memory(&self) -> bool {
         self.shared
+    }
+
+    /// Device address of the pinned host storage, not its device-local mirror.
+    /// Use only in a native submission leasing this allocation. On a discrete
+    /// GPU, writes to this address do not update the device-local mirror.
+    /// # Errors
+    /// Returns Unsupported when mapping is unavailable, or a driver error.
+    pub fn mapped_host_address(&self, allocation: &Allocation) -> Result<u64> {
+        if !self.host_mapping {
+            return Err(Error::Unsupported);
+        }
+        let host = Self::pointer(allocation)?;
+        let mut address = 0;
+        // SAFETY: the live allocation owns the registered/pinned host storage;
+        // the driver validates mapping on this context and writes the address.
+        unsafe {
+            check((self.api.mapped_pointer)(&raw mut address, host.cast(), 0))?;
+        }
+        Ok(address)
     }
 
     /// Native `CUstream` for scoped external-library submission.
@@ -695,7 +716,11 @@ unsafe impl Backend for Cuda {
                 check((self.api.host_alloc)(
                     &raw mut raw,
                     bytes,
-                    if self.shared { HOST_DEVICE_MAP } else { 0 },
+                    if self.host_mapping {
+                        HOST_DEVICE_MAP
+                    } else {
+                        0
+                    },
                 ))?;
                 let pointer = NonNull::new(raw.cast::<u8>()).ok_or(Error::Budget)?;
                 Some(Host::Pinned(pointer))
@@ -722,7 +747,11 @@ unsafe impl Backend for Cuda {
             check((self.api.register)(
                 memory.as_ptr().cast(),
                 memory.allocated_bytes(),
-                if self.shared { HOST_DEVICE_MAP } else { 0 },
+                if self.host_mapping {
+                    HOST_DEVICE_MAP
+                } else {
+                    0
+                },
             ))?;
         }
         Ok((self.create(bytes, Some(Host::Imported(memory)))?, cost))

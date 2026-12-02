@@ -47,6 +47,16 @@ pub enum EncodingOutput {
     /// compact extent into the consumed input arena. This is most useful
     /// for thousands of small frames.
     Compact,
+    /// Compact directly into the pinned host mirror of the consumed input.
+    /// Eliminates the second DMA and fence, but uses GPU stores over PCIe.
+    /// Requires CUDA mapped-host-memory support.
+    Mapped,
+}
+
+impl EncodingOutput {
+    const fn compacts(self) -> bool {
+        !matches!(self, Self::Scatter)
+    }
 }
 
 /// A validated, process-lifetime nvCOMP library handle.
@@ -83,7 +93,7 @@ impl Zstd {
         workload: Workload,
         output: EncodingOutput,
     ) -> Result<Batch> {
-        if output == EncodingOutput::Compact && !workload.encodes() {
+        if output.compacts() && !workload.encodes() {
             return Err(Error::Unsupported);
         }
         geometry::validate_request(frames, frame_bytes, device.limits().memory)?;
@@ -96,7 +106,7 @@ impl Zstd {
             })
         }?
         .await?;
-        let compact = output == EncodingOutput::Compact;
+        let compact = output.compacts();
         let [plain, encoded, metadata, scratch] = arena_sizes(geometry, compact)?;
         let encoded_placement = if compact && !workload.decodes() {
             Placement::Device
@@ -118,15 +128,28 @@ impl Zstd {
             return Err(Error::Budget);
         }
 
+        let plain = device.allocate(plain, Placement::HostDevice)?.await?;
+        if output == EncodingOutput::Mapped {
+            // SAFETY: this submission only queries the leased host address.
+            unsafe {
+                device.submit(std::slice::from_ref(&plain), |cuda, buffers| {
+                    let [plain] = buffers else {
+                        return Err(Error::Range);
+                    };
+                    cuda.mapped_host_address(plain).map(|_| ())
+                })
+            }?
+            .await?;
+        }
         Ok(Batch {
             device: device.clone(),
             api,
             geometry,
-            plain: device.allocate(plain, Placement::HostDevice)?.await?,
+            plain,
             encoded: device.allocate(encoded, encoded_placement)?.await?,
             metadata: device.allocate(metadata, Placement::HostDevice)?.await?,
             scratch: device.allocate(scratch, Placement::Device)?.await?,
-            compact,
+            output,
         })
     }
 }
@@ -150,7 +173,7 @@ pub struct Batch {
     encoded: Buffer<Cuda>,
     metadata: Buffer<Cuda>,
     scratch: Buffer<Cuda>,
-    compact: bool,
+    output: EncodingOutput,
 }
 
 #[derive(Clone, Copy)]
@@ -391,7 +414,12 @@ impl Batch {
             self.metadata.clone(),
             self.scratch.clone(),
         ];
-        let compact = self.compact && !direction.decode();
+        let output = if direction.decode() {
+            EncodingOutput::Scatter
+        } else {
+            self.output
+        };
+        let mapped = output == EncodingOutput::Mapped;
         let size_offset = if direction.decode() {
             descriptors.actual
         } else {
@@ -410,6 +438,11 @@ impl Batch {
                 0,
                 output_ranges.last().ok_or(Error::Range)?.end,
             )?]
+        } else if mapped {
+            let extent = count
+                .checked_mul(geometry.encoded_stride)
+                .ok_or(Error::Range)?;
+            vec![Region::new(&self.plain, 0, extent)?]
         } else {
             Vec::new()
         };
@@ -423,18 +456,27 @@ impl Batch {
         // All lengths/strides were validated, the vendor library is retained
         // for the process lifetime, and the trusted decode contract is explicit.
         let ((), mapping) = unsafe {
-            self.device
-                .submit_mapped_readback(input, &buffers, &readback, move |cuda, buffers| {
+            self.device.submit_mapped_readback(
+                input,
+                &buffers,
+                &readback,
+                if mapped {
+                    HostAccess::ReadHost
+                } else {
+                    HostAccess::Read
+                },
+                move |cuda, buffers| {
                     submit(
                         cuda,
                         buffers,
                         api,
                         geometry,
                         descriptors,
-                        (direction, compact),
+                        (direction, output),
                         &plan,
                     )
-                })
+                },
+            )
         }?
         .await?;
         let meta = mapping.bytes(metadata_index)?;
@@ -448,11 +490,13 @@ impl Batch {
         )?;
         let (mapping, packed) = if direction.decode() {
             (mapping, Some(output_ranges))
+        } else if mapped {
+            (mapping, Some(packed_ranges(sizes, compact::ALIGNMENT)?))
         } else {
             // Encoding needs one additional transfer once sizes are known.
             // Compaction has already completed on the same native stream.
             drop(mapping.release()?);
-            if compact {
+            if output.compacts() {
                 let ranges = packed_ranges(sizes, compact::ALIGNMENT)?;
                 let end = ranges.last().ok_or(Error::Range)?.end;
                 let mapping = self
@@ -688,10 +732,10 @@ fn submit(
     api: &Api,
     geometry: Geometry,
     layout: Descriptors,
-    operation: (Direction, bool),
+    operation: (Direction, EncodingOutput),
     layout_plan: &Plan,
 ) -> Result<()> {
-    let (direction, compact) = operation;
+    let (direction, output) = operation;
     let [plain, encoded, metadata, scratch] = buffers else {
         return Err(Error::Range);
     };
@@ -759,11 +803,41 @@ fn submit(
         }
     };
     ffi::check(status, "submit")?;
-    if compact {
+    if output.compacts() {
+        let destination = if output == EncodingOutput::Mapped {
+            cuda.mapped_host_address(plain)?
+        } else {
+            plain.address()
+        };
         // SAFETY: all buffers belong to the same reserved arena. The vendor
         // encode and compaction kernels run on the selected stream. Neither
         // the consumed plain input nor codec scratch is needed after encoding.
-        unsafe { compact::submit(cuda, encoded, plain, metadata, scratch, geometry, layout) }?;
+        unsafe {
+            compact::submit(
+                cuda,
+                encoded,
+                (plain, destination),
+                metadata,
+                scratch,
+                geometry,
+                layout,
+            )
+        }?;
+        if output == EncodingOutput::Mapped {
+            // SAFETY: only the metadata mirror requires DMA. The compaction
+            // kernel writes the pinned plain mirror directly; both transfers
+            // retire under the same ordered stream fence.
+            unsafe {
+                cuda.transfer(
+                    &[Transfer {
+                        allocation: metadata,
+                        offset: layout.encoded_sizes,
+                        len: layout.bytes - layout.encoded_sizes,
+                    }],
+                    TransferDirection::Download,
+                )?;
+            }
+        }
     }
     Ok(())
 }

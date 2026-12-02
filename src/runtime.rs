@@ -1114,14 +1114,18 @@ impl<B: Backend> Device<B> {
     /// only after the selected slot establishes completion. Additional
     /// allocations (including device-only workspace) participate in the
     /// same dependency set. This is useful for codecs and other staged GPU
-    /// workloads without host fence round trips between stages.
+    /// workloads without host fence round trips between stages. ReadHost
+    /// skips the automatic download for native operations that explicitly
+    /// populate the host storage. Both readback modes are read-only.
     ///
     /// # Safety
     /// The native operation must obey the same contract as `submit`:
     /// only the explicitly leased buffers, checked bounds and selected
     /// native queue may be used. The complete native access set must be
     /// passed in buffers. It must not panic, reenter the lane or retain
-    /// handles past completion. External resources must remain live.
+    /// handles past completion. External resources must remain live. When
+    /// using ReadHost, the operation must arrange any backend-specific
+    /// synchronization required for host visibility before the slot completes.
     ///
     /// # Errors
     /// Returns foreign-buffer, region, admission, mapping, native operation
@@ -1132,8 +1136,12 @@ impl<B: Backend> Device<B> {
         mut input: HostBatch<B>,
         buffers: &[Buffer<B>],
         readback: &[Region<B>],
+        access: HostAccess,
         operation: impl FnOnce(&mut B, &[&B::Allocation]) -> Result<T> + Send + 'static,
     ) -> Result<Completion<(T, HostBatch<B>)>> {
+        if access.uploads() {
+            return Err(Error::Unsupported);
+        }
         let input_ids = self.check_regions(&input.0.as_ref().ok_or(Error::Closed)?.regions)?;
         let mut ids = self.check_regions(readback)?;
         for buffer in buffers {
@@ -1169,7 +1177,7 @@ impl<B: Backend> Device<B> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let value = operation(&mut state.backend, &allocations)?;
-                let mapping = state.map_regions(readback, HostAccess::Read)?;
+                let mapping = state.map_regions(readback, access)?;
                 Ok((value, mapping))
             },
             |_, value| Ok(value),

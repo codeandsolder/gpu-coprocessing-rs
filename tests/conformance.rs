@@ -10,6 +10,8 @@ struct Reference {
     fence: Option<mpsc::Receiver<Result<()>>>,
     slot: usize,
     drain_failure: bool,
+    uploads: usize,
+    downloads: usize,
     drop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -20,6 +22,8 @@ impl Reference {
             fence: None,
             slot: 0,
             drain_failure: false,
+            uploads: 0,
+            downloads: 0,
             drop_signal: None,
         }
     }
@@ -91,8 +95,12 @@ unsafe impl Backend for Reference {
     unsafe fn transfer(
         &mut self,
         _regions: &[gpu_coprocessing::Transfer<'_, Self::Allocation>],
-        _direction: gpu_coprocessing::TransferDirection,
+        direction: gpu_coprocessing::TransferDirection,
     ) -> Result<()> {
+        match direction {
+            gpu_coprocessing::TransferDirection::Upload => self.uploads += 1,
+            gpu_coprocessing::TransferDirection::Download => self.downloads += 1,
+        }
         Ok(())
     }
     fn configure_slots(&mut self, requested: usize) -> Result<usize> {
@@ -567,6 +575,14 @@ fn shutdown_quarantines_an_owner_when_driver_cannot_confirm_quiescence() -> Resu
 
 #[test]
 fn fused_mapping_native_readback_is_one_owned_chain() -> Result<()> {
+    use gpu_coprocessing::HostAccess;
+    for (access, downloads) in [(HostAccess::Read, 1), (HostAccess::ReadHost, 0)] {
+        fused_mapping_case(access, downloads)?;
+    }
+    Ok(())
+}
+
+fn fused_mapping_case(access: gpu_coprocessing::HostAccess, downloads: usize) -> Result<()> {
     use gpu_coprocessing::{HostAccess, Region};
     use std::time::Duration;
     let device = device(128, 8)?;
@@ -585,6 +601,7 @@ fn fused_mapping_native_readback_is_one_owned_chain() -> Result<()> {
             input,
             &[source.clone(), target.clone()],
             &[Region::new(&target, 7, 5)?],
+            access,
             move |backend, buffers| {
                 let [source, target] = buffers else {
                     return Err(Error::Range);
@@ -601,10 +618,16 @@ fn fused_mapping_native_readback_is_one_owned_chain() -> Result<()> {
     // readback is exposed its mapping owns target until explicitly released.
     let dependent = device.read(&target, |_| Ok(()))?;
     release.send(Ok(())).map_err(|_| Error::Closed)?;
-    let ((), result) = pending.wait()?;
+    let ((), mut result) = pending.wait()?;
     assert_eq!(result.bytes(0)?, &[17; 5]);
+    assert_eq!(result.bytes_mut(0), Err(Error::Unsupported));
     assert_eq!(dependent.wait(), Err(Error::Busy));
     result.release()?.wait()?;
+    // SAFETY: this operation inspects only the reference backend counters.
+    let counts =
+        unsafe { device.submit(&[], |backend, _| Ok((backend.uploads, backend.downloads))) }?
+            .wait()?;
+    assert_eq!(counts, (1, downloads));
     assert_eq!(
         device.read(&target, |bytes| Ok(bytes.to_vec()))?.wait()?,
         [vec![0; 7], vec![17; 5], vec![0; 20]].concat()
@@ -633,6 +656,7 @@ fn rejected_fused_submission_returns_input_ownership() -> Result<()> {
             input,
             &[source.clone(), target.clone()],
             &[Region::whole(&target)],
+            HostAccess::Read,
             |_, _| Ok(()),
         )
     }?
