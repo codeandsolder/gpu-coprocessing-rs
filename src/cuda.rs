@@ -6,7 +6,8 @@ use crate::{
 };
 use libloading::Library;
 use std::{
-    ffi::c_void,
+    collections::HashMap,
+    ffi::{CStr, CString, c_void},
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex, PoisonError},
     time::Duration,
@@ -16,6 +17,19 @@ type Handle = *mut c_void;
 type Status = i32;
 type Unary = unsafe extern "C" fn(Handle) -> Status;
 type DeviceFree = unsafe extern "C" fn(u64) -> Status;
+type LaunchKernel = unsafe extern "C" fn(
+    Handle,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    Handle,
+    *mut Handle,
+    *mut Handle,
+) -> Status;
 
 const EVENT_BLOCKING_NO_TIMING: u32 = 3;
 const CUDA_ERROR_NOT_READY: Status = 600;
@@ -64,6 +78,10 @@ struct Api {
     event_record: unsafe extern "C" fn(Handle, Handle) -> Status,
     host_func: unsafe extern "C" fn(Handle, unsafe extern "C" fn(Handle), Handle) -> Status,
     stream_query: Unary,
+    module_load: unsafe extern "C" fn(*mut Handle, *const c_void) -> Status,
+    module_unload: Unary,
+    module_function: unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> Status,
+    launch_kernel: LaunchKernel,
     event_query: Unary,
     alloc: unsafe extern "C" fn(*mut u64, usize) -> Status,
     free: DeviceFree,
@@ -115,6 +133,10 @@ impl Api {
                 event_record: symbol!("cuEventRecord"),
                 host_func: symbol!("cuLaunchHostFunc"),
                 stream_query: symbol!("cuStreamQuery"),
+                module_load: symbol!("cuModuleLoadData"),
+                module_unload: symbol!("cuModuleUnload"),
+                module_function: symbol!("cuModuleGetFunction"),
+                launch_kernel: symbol!("cuLaunchKernel"),
                 event_query: symbol!("cuEventQuery"),
                 alloc: symbol!("cuMemAlloc_v2"),
                 free: symbol!("cuMemFree_v2"),
@@ -274,12 +296,76 @@ impl Fence {
     }
 }
 
+struct Module {
+    api: Arc<Api>,
+    handle: Handle,
+    functions: HashMap<&'static CStr, Handle>,
+}
+
+impl Module {
+    fn load(api: Arc<Api>, ptx: &str) -> Result<Self> {
+        let ptx = CString::new(ptx).map_err(|_| Error::Range)?;
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: NUL-terminated PTX, owning lane's current context. CUDA
+        // consumes the input during this call.
+        unsafe {
+            check((api.module_load)(&raw mut handle, ptx.as_ptr().cast()))?;
+        }
+        Ok(Self {
+            api,
+            handle,
+            functions: HashMap::new(),
+        })
+    }
+
+    fn function(&mut self, name: &'static CStr) -> Result<Handle> {
+        match self.functions.entry(name) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut handle = std::ptr::null_mut();
+                // SAFETY: retained module in the current CUDA context;
+                // symbol is NUL-terminated and the output pointer is live.
+                unsafe {
+                    check((self.api.module_function)(
+                        &raw mut handle,
+                        self.handle,
+                        name.as_ptr(),
+                    ))?;
+                }
+                Ok(*entry.insert(handle))
+            }
+        }
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: the owner destroys all execution slots before modules,
+        // with the retained context still current.
+        unsafe {
+            (self.api.module_unload)(self.handle);
+        }
+    }
+}
+
+/// Native CUDA kernel launch geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launch {
+    /// Grid dimensions in blocks.
+    pub grid: [u32; 3],
+    /// Block dimensions in threads.
+    pub block: [u32; 3],
+    /// Dynamic shared memory per block.
+    pub shared_bytes: u32,
+}
+
 /// CUDA device with independently fenced nonblocking native streams.
 pub struct Cuda {
     api: Arc<Api>,
     device: i32,
     context: Handle,
     slots: Vec<Slot>,
+    modules: HashMap<&'static str, Module>,
     selected: usize,
     stream: Handle,
     event: Handle,
@@ -414,6 +500,7 @@ impl Cuda {
             device,
             context,
             slots: Vec::new(),
+            modules: HashMap::new(),
             selected: 0,
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
@@ -448,6 +535,56 @@ impl Cuda {
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn context(&self) -> Handle {
         self.context
+    }
+
+    /// Submit a kernel from trusted static PTX to the selected stream.
+    /// Modules and function handles are cached for the owning context;
+    /// their lifetimes extend through all in-flight work.
+    ///
+    /// # Safety
+    /// The caller must supply valid trusted PTX, the exact kernel argument
+    /// ABI and legal launch geometry. Every accessed runtime allocation
+    /// must be leased in the enclosing native submission; any external
+    /// resources must remain valid until completion. Kernel argument
+    /// pointers must reference initialized values for the duration of this
+    /// call. The module must not use unleased external memory or mutable
+    /// global state shared unsafely by concurrent launches.
+    ///
+    /// # Errors
+    /// Returns driver/JIT, symbol lookup or launch errors.
+    pub unsafe fn launch_ptx(
+        &mut self,
+        ptx: &'static str,
+        entry: &'static CStr,
+        launch: Launch,
+        arguments: &mut [*mut c_void],
+    ) -> Result<()> {
+        let module = match self.modules.entry(ptx) {
+            std::collections::hash_map::Entry::Occupied(module) => module.into_mut(),
+            std::collections::hash_map::Entry::Vacant(module) => {
+                module.insert(Module::load(Arc::clone(&self.api), ptx)?)
+            }
+        };
+        let function = module.function(entry)?;
+        let [gx, gy, gz] = launch.grid;
+        let [bx, by, bz] = launch.block;
+        // SAFETY: the caller supplies the complete kernel/argument contract;
+        // the cached module and selected stream belong to the current context.
+        unsafe {
+            check((self.api.launch_kernel)(
+                function,
+                gx,
+                gy,
+                gz,
+                bx,
+                by,
+                bz,
+                launch.shared_bytes,
+                self.stream,
+                arguments.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))
+        }
     }
 
     fn record_fence(&self) -> Result<Option<Fence>> {
@@ -763,6 +900,7 @@ impl Drop for Cuda {
     fn drop(&mut self) {
         // All slot/event owners must be destroyed before context release.
         self.slots.clear();
+        self.modules.clear();
         // SAFETY: the retained primary context belongs to this lane.
         unsafe {
             let _ = (self.api.current)(std::ptr::null_mut());

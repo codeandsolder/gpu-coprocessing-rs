@@ -1,0 +1,75 @@
+== compact-262144.log ==
+arenas=1 chunk=262144 frames=113 output=Compact pinned=88879020 device=468328851
+verified encode: objects=33 frames=113 stored_bytes=9016687
+verified decode: objects=33 frames=113 stored_bytes=9450810
+peak_in_flight=1
+== compact-32768.log ==
+arenas=1 chunk=32768 frames=785 output=Compact pinned=77228300 device=356785179
+verified encode: objects=33 frames=785 stored_bytes=9612853
+verified decode: objects=33 frames=785 stored_bytes=10035533
+peak_in_flight=1
+== compact-65536.log ==
+arenas=1 chunk=65536 frames=401 output=Compact pinned=78870284 device=452884379
+verified encode: objects=33 frames=401 stored_bytes=9374707
+verified decode: objects=33 frames=401 stored_bytes=9824801
+peak_in_flight=1
+== compact-8192.log ==
+arenas=1 chunk=8192 frames=3084 output=Compact pinned=76026768 device=284849135
+verified encode: objects=33 frames=3084 stored_bytes=10373561
+verified decode: objects=33 frames=3084 stored_bytes=10578398
+peak_in_flight=1
+== edge-255.log ==
+arenas=2 chunk=8192 frames=255 output=Compact pinned=12572520 device=354405718
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== edge-256.log ==
+arenas=2 chunk=8192 frames=256 output=Compact pinned=12621824 device=354481806
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== edge-257.log ==
+arenas=2 chunk=8192 frames=257 output=Compact pinned=12671128 device=354557910
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== edge-300.log ==
+arenas=2 chunk=8192 frames=300 output=Compact pinned=14791200 device=357830302
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=1
+== edge-31.log ==
+arenas=2 chunk=8192 frames=31 output=Compact pinned=1528424 device=337358870
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== edge-32.log ==
+arenas=2 chunk=8192 frames=32 output=Compact pinned=1577728 device=337434958
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== edge-33.log ==
+arenas=2 chunk=8192 frames=33 output=Compact pinned=1627032 device=337511062
+verified encode: objects=300 frames=300 stored_bytes=396509
+verified decode: objects=300 frames=300 stored_bytes=396421
+peak_in_flight=2
+== scatter-262144.log ==
+arenas=1 chunk=262144 frames=113 output=Scatter pinned=59253132 device=438702963
+verified encode: objects=33 frames=113 stored_bytes=9016687
+verified decode: objects=33 frames=113 stored_bytes=9450810
+peak_in_flight=1
+== scatter-32768.log ==
+arenas=1 chunk=32768 frames=785 output=Scatter pinned=51492860 device=331049739
+verified encode: objects=33 frames=785 stored_bytes=9612853
+verified decode: objects=33 frames=785 stored_bytes=10035533
+peak_in_flight=1
+== scatter-65536.log ==
+arenas=1 chunk=65536 frames=401 output=Scatter pinned=52583932 device=426598027
+verified encode: objects=33 frames=401 stored_bytes=9374707
+verified decode: objects=33 frames=401 stored_bytes=9824801
+peak_in_flight=1
+== scatter-8192.log ==
+arenas=1 chunk=8192 frames=3084 output=Scatter pinned=50713296 device=259535663
+verified encode: objects=33 frames=3084 stored_bytes=10373561
+verified decode: objects=33 frames=3084 stored_bytes=10578398
+peak_in_flight=1
