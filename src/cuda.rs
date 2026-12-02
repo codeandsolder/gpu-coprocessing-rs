@@ -366,6 +366,15 @@ enum HostMapping {
     Shared,
 }
 
+impl HostMapping {
+    const fn flags(self) -> u32 {
+        match self {
+            Self::Unavailable => 0,
+            Self::Discrete | Self::Shared => HOST_DEVICE_MAP,
+        }
+    }
+}
+
 /// CUDA device with independently fenced nonblocking native streams.
 pub struct Cuda {
     api: Arc<Api>,
@@ -725,11 +734,7 @@ unsafe impl Backend for Cuda {
                 check((self.api.host_alloc)(
                     &raw mut raw,
                     bytes,
-                    if self.host_mapping != HostMapping::Unavailable {
-                        HOST_DEVICE_MAP
-                    } else {
-                        0
-                    },
+                    self.host_mapping.flags(),
                 ))?;
                 let pointer = NonNull::new(raw.cast::<u8>()).ok_or(Error::Budget)?;
                 Some(Host::Pinned(pointer))
@@ -756,11 +761,7 @@ unsafe impl Backend for Cuda {
             check((self.api.register)(
                 memory.as_ptr().cast(),
                 memory.allocated_bytes(),
-                if self.host_mapping != HostMapping::Unavailable {
-                    HOST_DEVICE_MAP
-                } else {
-                    0
-                },
+                self.host_mapping.flags(),
             ))?;
         }
         Ok((self.create(bytes, Some(Host::Imported(memory)))?, cost))
