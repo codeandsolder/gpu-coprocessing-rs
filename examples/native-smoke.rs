@@ -2,20 +2,21 @@ use gpu_coprocessing::{
     Device, Error, HostAccess, HostMemory, Limits, Memory, Placement, Region, Result,
 };
 
-const fn limits() -> Limits {
+const fn limits(streams: usize) -> Limits {
     Limits {
         memory: Memory {
             host: 64 * 1024 * 1024,
             device: 64 * 1024 * 1024,
         },
         pending: 16,
+        streams,
     }
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_native_memory_and_import() -> Result<()> {
+fn cuda_native_memory_and_import(streams: usize) -> Result<()> {
     use gpu_coprocessing::cuda::Cuda;
-    let device = Device::open(limits(), || Cuda::open(0))?;
+    let device = Device::open(limits(streams), |_| Cuda::open(0))?;
     let buffer = device
         .allocate(1024 * 1024, Placement::HostDevice)?
         .wait()?;
@@ -52,19 +53,22 @@ fn cuda_native_memory_and_import() -> Result<()> {
     let imported = device.import(host)?.wait()?;
     check_fill(&device, &imported, 91)?;
     drop(imported);
+    check_pipeline(&device, cuda_copy)?;
     drop(buffer);
     device.shutdown()
 }
 
 #[cfg(feature = "vulkan")]
-fn vulkan_native_memory_and_import(prefer_integrated: bool) -> Result<()> {
+fn vulkan_native_memory_and_import(prefer_integrated: bool, streams: usize) -> Result<()> {
     use ash::vk;
     use gpu_coprocessing::vulkan::{Vulkan, adapters};
     let adapter = adapters()?
         .into_iter()
         .find(|a| a.compute && a.integrated == prefer_integrated)
         .ok_or(Error::Unsupported)?;
-    let device = Device::open(limits(), move || Vulkan::open(adapter.ordinal))?;
+    let device = Device::open(limits(streams), move |streams| {
+        Vulkan::open(adapter.ordinal, streams)
+    })?;
     let buffer = device
         .allocate(1024 * 1024 + 3, Placement::HostDevice)?
         .wait()?;
@@ -79,7 +83,7 @@ fn vulkan_native_memory_and_import(prefer_integrated: bool) -> Result<()> {
     unsafe {
         device.submit(std::slice::from_ref(&buffer), |gpu, buffers| {
             let allocation = buffers.first().ok_or(Error::Range)?;
-            gpu.record(|native, command| {
+            gpu.record(buffers, |native, command| {
                 native.cmd_fill_buffer(
                     command,
                     allocation.buffer(),
@@ -103,7 +107,7 @@ fn vulkan_native_memory_and_import(prefer_integrated: bool) -> Result<()> {
         unsafe {
             device.submit(std::slice::from_ref(&imported), |gpu, buffers| {
                 let allocation = buffers.first().ok_or(Error::Range)?;
-                gpu.record(|native, command| {
+                gpu.record(buffers, |native, command| {
                     native.cmd_fill_buffer(
                         command,
                         allocation.buffer(),
@@ -118,6 +122,7 @@ fn vulkan_native_memory_and_import(prefer_integrated: bool) -> Result<()> {
         .wait()?;
         check_fill(&device, &imported, 0x67)?;
     }
+    check_pipeline(&device, vulkan_copy)?;
     drop(buffer);
     device.shutdown()
 }
@@ -183,11 +188,141 @@ fn check_ranges<B: gpu_coprocessing::Backend>(
     readback.release()?.wait()
 }
 
+type NativeCopy<B> =
+    unsafe fn(&mut B, &[&<B as gpu_coprocessing::Backend>::Allocation]) -> Result<()>;
+
+unsafe fn cuda_copy(
+    cuda: &mut gpu_coprocessing::cuda::Cuda,
+    buffers: &[&gpu_coprocessing::cuda::Allocation],
+) -> Result<()> {
+    let [source, target] = buffers else {
+        return Err(Error::Range);
+    };
+    if source.len() != target.len() {
+        return Err(Error::Range);
+    }
+    // SAFETY: the two buffers are distinct, live and reserved by the
+    // scheduler through completion. The native driver is retained by Cuda.
+    unsafe {
+        let lib = libloading::Library::new("libcuda.so.1")
+            .map_err(|error| Error::Driver(error.to_string()))?;
+        let copy: libloading::Symbol<
+            unsafe extern "C" fn(u64, u64, usize, *mut std::ffi::c_void) -> i32,
+        > = lib
+            .get(b"cuMemcpyDtoDAsync_v2\0")
+            .map_err(|error| Error::Driver(error.to_string()))?;
+        let status = copy(
+            target.address(),
+            source.address(),
+            source.len(),
+            cuda.stream(),
+        );
+        if status != 0 {
+            return Err(Error::Driver(format!("CUDA copy {status}")));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn vulkan_copy(
+    gpu: &mut gpu_coprocessing::vulkan::Vulkan,
+    buffers: &[&gpu_coprocessing::vulkan::Allocation],
+) -> Result<()> {
+    use ash::vk;
+    let [source, target] = buffers else {
+        return Err(Error::Range);
+    };
+    if source.len() != target.len() {
+        return Err(Error::Range);
+    }
+    let size = u64::try_from(source.len()).map_err(|_| Error::Range)?;
+    // SAFETY: complete leased access set; the distinct native allocations
+    // have transfer usage and remain live until the recorded fence completes.
+    unsafe {
+        gpu.record(buffers, |device, command| {
+            device.cmd_copy_buffer(
+                command,
+                source.buffer(),
+                target.buffer(),
+                &[vk::BufferCopy::default().size(size)],
+            );
+            Ok(())
+        })
+    }
+}
+
+fn check_pipeline<B: gpu_coprocessing::Backend>(
+    device: &Device<B>,
+    copy: NativeCopy<B>,
+) -> Result<()> {
+    const BYTES: usize = 4 * 1024 * 1024;
+    const JOBS: usize = 3;
+    const ROUNDS: usize = 8;
+    let pairs = (0..JOBS)
+        .map(|_| {
+            Ok((
+                device.allocate(BYTES, Placement::HostDevice)?.wait()?,
+                device.allocate(BYTES, Placement::HostDevice)?.wait()?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let caps = device.capabilities()?.wait()?;
+    let start = std::time::Instant::now();
+    for round in 0..ROUNDS {
+        let mut writes = Vec::new();
+        let mut copies = Vec::new();
+        let mut reads = Vec::new();
+        // Queue three upload->compute->readback chains without waiting
+        // between submissions. Each byte must survive across native queues.
+        for (index, (input, output)) in pairs.iter().enumerate() {
+            let value = u8::try_from(round * JOBS + index + 1).map_err(|_| Error::Range)?;
+            writes.push(device.write(input, move |bytes| {
+                bytes.fill(value);
+                Ok(())
+            })?);
+            // SAFETY: copy receives two distinct leased allocations.
+            copies.push(unsafe {
+                device.submit(&[input.clone(), output.clone()], move |gpu, buffers| {
+                    copy(gpu, buffers)
+                })
+            }?);
+            reads.push(device.read(output, move |bytes| Ok(bytes.iter().all(|&b| b == value)))?);
+        }
+        for write in writes {
+            write.wait()?;
+        }
+        for copied in copies {
+            copied.wait()?;
+        }
+        for read in reads {
+            if !read.wait()? {
+                return Err(Error::Driver("pipelined copy mismatch".into()));
+            }
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let stats = device.statistics()?.wait()?;
+    println!(
+        "pipeline backend={} streams={} native_queues={} peak={} payload_mib={} seconds={elapsed:.6}",
+        caps.backend,
+        stats.streams,
+        caps.native_queues,
+        stats.peak_in_flight,
+        (BYTES / (1024 * 1024)) * JOBS * ROUNDS
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    match std::env::args().nth(1).as_deref() {
-        Some("cuda") => cuda_native_memory_and_import(),
-        Some("vulkan") => vulkan_native_memory_and_import(true),
-        Some("vulkan-discrete") => vulkan_native_memory_and_import(false),
+    let mut args = std::env::args().skip(1);
+    let backend = args.next().ok_or(Error::Unsupported)?;
+    let streams = args.next().map_or(Ok(3), |text| {
+        text.parse::<usize>().map_err(|_| Error::Range)
+    })?;
+    match backend.as_str() {
+        "cuda" => cuda_native_memory_and_import(streams),
+        "vulkan" => vulkan_native_memory_and_import(true, streams),
+        "vulkan-discrete" => vulkan_native_memory_and_import(false, streams),
         _ => Err(Error::Unsupported),
     }
 }

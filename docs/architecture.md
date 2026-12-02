@@ -30,23 +30,66 @@ native CAS compression and decompression (codeandsolder/sccache-deduplicated
   capability. No codec, content ID, wire format, deadline policy or filesystem
   code belongs in the runtime.
 
+## Execution model
+
+One owner manages allocations and native submissions. A bounded pending queue
+contains commands with allocation access sets, or global barriers. A command
+can overtake blocked work only if its allocation set is disjoint from all
+earlier blocked commands and in-flight work. This preserves order for every
+allocation, permits independent GPU operations to overlap, and prevents a
+later release from reclaiming storage used by a detached completion.
+Allocation granularity is deliberate: external kernels may access arbitrary
+regions of any leased allocation. A range-based read/write hazard API is
+not inferred from a native callback.
+
+A separate control slot performs allocation initialization and other ordered
+barriers. Up to Limits.streams asynchronous slots share the same memory
+budget. The owner submits transfers and native work; fixed per-slot waiters
+only sleep on a reserved fence/event, then send completion to the owner.
+If a single status query establishes completion already, retirement is
+inline. No polling loop, thread-per-frame, or per-operation GPU context.
+Admission covers queued plus running operations, including pending fences.
+Release commands bypass admission but not dependencies.
+
+CUDA: one retained primary context with nonblocking streams and reusable
+blocking events. CUDA transfer descriptors retain exact host/device byte
+ranges. CUDA waiters make the same retained context current while waiting.
+
+Vulkan: Vulkan 1.2 timeline semaphore feature required. Multiple distinct
+queues from one compute family (up to hardware count; slots can share a
+queue). Each slot retains its own command buffer, fence and timeline.
+Every allocation tracks the last successfully submitted semaphore/value.
+Native record takes the complete allocation access set, waits on each
+distinct previous timeline at its maximum required value, signals its own
+monotonic value and publishes those dependency records only after submission
+succeeds. GPU memory dependencies are required even when the CPU has
+observed the preceding fence. A host-read barrier makes coherent mapped
+memory visible before the fence; queue submission handles host writes.
+See [Vulkan synchronization specification](https://docs.vulkan.org/spec/latest/chapters/synchronization.html).
+
+Creation and import perform only native allocation/registration. The runtime
+owns and charges storage before clear/upload is submitted; this makes
+partial initialization subject to the same quiescence policy as other work.
+If a native completion fails, close admission and drain all queues.
+If quiescence cannot be confirmed, retain potentially accessed allocations
+and the native owner, report an error at shutdown, and quarantine those
+bounded resources until process exit. Do not reopen a quarantined GPU
+repeatedly in one process. Confirmed terminal Vulkan device loss permits
+native destruction.
+
 ## Development priorities
 
-1. Validate allocation/import, transfer and native work on RTX 2060 (CUDA),
-   Renoir (Vulkan shared memory), and Vulkan discrete. Test asynchronous
-   completion, pressure, device loss, and imported-memory lifetime.
-2. Generalize ordered lanes to explicit multi-stream batches with transfer
-   dependencies, in-flight accounting and completion wakeups. Exact-range
-   CUDA batched DMA and Vulkan multi-region copies are now implemented.
-3. Measure off-lane host IO leases against the existing persistent pinned
-   DMA benchmarks, including latency under multiple independent jobs.
-4. Implement sccache codec executor using this library and separate
-   nvCOMP adapter; portable Vulkan decoder is a separate algorithm project.
-   Evaluate codec and frame size independently, maintain decoded content
-   identity, measure actual traffic, CPU and p95/p99 latency.
-5. Validate a second workload such as GPU hashing or geometry. Support
-   ARM64 Linux and capability-dependent UMA/discrete GPU allocation,
-   then additional backends based on actual workloads.
+1. Integrate the separate nvCOMP codec adapter using the runtime's pooled
+   arenas and exact range mappings. Evaluate codec/frame size independently,
+   preserve decoded identity, measure actual traffic, CPU and p95/p99 latency.
+   Keep the portable Vulkan decoder separate.
+2. Combine upload/compute/readback phases into native chains when algorithm
+   semantics allow, eliminating host fence round trips without losing lease
+   ownership. Measure against existing persistent native DMA experiments.
+3. Validate a second workload such as GPU hashing or geometry; test actual
+   ARM64 Linux hardware with capability-dependent UMA/discrete allocation.
+4. Add profiling and workload-specific admission policy outside the runtime.
+   Do not assume a speedup from synthetic copy benchmarks.
 
 The original 256 KiB CAS framing is not a requirement. Codec or representation
 changes may be coordinated in sccache; the runtime API deliberately does not

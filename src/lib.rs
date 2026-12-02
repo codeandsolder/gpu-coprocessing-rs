@@ -4,6 +4,7 @@ mod completion;
 mod host;
 mod mapping;
 mod runtime;
+mod schedule;
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -17,6 +18,7 @@ pub use runtime::{
     Backend, Buffer, Capabilities, Device, Limits, Memory, Placement, Statistics, Transfer,
     TransferDirection,
 };
+pub use schedule::FenceWait;
 
 /// An allocation, execution or admission failure.
 #[derive(Debug, Clone, PartialEq, Eq)]

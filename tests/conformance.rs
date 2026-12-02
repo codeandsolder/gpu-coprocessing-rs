@@ -5,16 +5,43 @@ use std::sync::mpsc;
 
 /// The reference device deliberately has no Send implementation. Its native
 /// state is constructed and destroyed on the owning lane.
-struct Reference(std::rc::Rc<()>);
+struct Reference {
+    marker: std::rc::Rc<()>,
+    fence: Option<mpsc::Receiver<Result<()>>>,
+    slot: usize,
+    drain_failure: bool,
+    drop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Reference {
+    fn new() -> Self {
+        Self {
+            marker: std::rc::Rc::new(()),
+            fence: None,
+            slot: 0,
+            drain_failure: false,
+            drop_signal: None,
+        }
+    }
+}
+
+impl Drop for Reference {
+    fn drop(&mut self) {
+        if let Some(signal) = &self.drop_signal {
+            signal.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 // SAFETY: reference allocations are initialized Vecs or uniquely owned host
 // allocations, and all operations are synchronous.
 unsafe impl Backend for Reference {
     type Allocation = HostMemory;
     fn capabilities(&self) -> Capabilities {
-        let _ = &self.0;
+        let _ = &self.marker;
         Capabilities {
             backend: "reference",
+            native_queues: 1,
             shared_host_memory: true,
             host_import: true,
             import_alignment: Some(1),
@@ -68,6 +95,26 @@ unsafe impl Backend for Reference {
     ) -> Result<()> {
         Ok(())
     }
+    fn configure_slots(&mut self, requested: usize) -> Result<usize> {
+        Ok(requested)
+    }
+    unsafe fn select_slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
+    unsafe fn seal(&mut self) -> Result<Option<gpu_coprocessing::FenceWait>> {
+        Ok(self.fence.take().map(|receiver| {
+            let wait: gpu_coprocessing::FenceWait =
+                Box::new(move || receiver.recv().map_err(|_| Error::Closed)?);
+            wait
+        }))
+    }
+    unsafe fn drain(&mut self) -> Result<()> {
+        if self.drain_failure {
+            Err(Error::Driver("quiescence unconfirmed".into()))
+        } else {
+            Ok(())
+        }
+    }
     unsafe fn finish(&mut self) -> Result<()> {
         Ok(())
     }
@@ -81,8 +128,9 @@ fn device(bytes: usize, pending: usize) -> Result<Device<Reference>> {
                 device: bytes,
             },
             pending,
+            streams: 3,
         },
-        || Ok(Reference(std::rc::Rc::new(()))),
+        |_| Ok(Reference::new()),
     )
 }
 
@@ -317,5 +365,159 @@ fn shutdown_requires_released_leases_and_closes_clones() -> Result<()> {
     drop(buffer);
     device.shutdown()?;
     assert!(matches!(clone.statistics(), Err(Error::Closed)));
+    Ok(())
+}
+
+#[test]
+fn independent_work_overtakes_conflicts_and_preserves_order() -> Result<()> {
+    use std::time::Duration;
+    let device = device(128, 16)?;
+    let first = device.allocate(64, Placement::HostDevice)?.wait()?;
+    let second = device.allocate(64, Placement::HostDevice)?.wait()?;
+    let (release, gate) = mpsc::channel();
+    let (seen, issued) = mpsc::channel();
+    // SAFETY: reference backend writes only leased storage and installs a
+    // mock fence. It must not be retired until the test releases that fence.
+    let pending = unsafe {
+        device.submit(std::slice::from_ref(&first), move |backend, buffers| {
+            let buffer = buffers.first().ok_or(Error::Range)?;
+            std::ptr::write_bytes(buffer.as_ptr(), 3, buffer.len());
+            backend.fence = Some(gate);
+            seen.send(backend.slot).map_err(|_| Error::Closed)
+        })
+    }?;
+    let first_slot = issued
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| Error::Closed)?;
+    let (dependent_tx, dependent_rx) = mpsc::channel();
+    // SAFETY: exclusively leased reference buffer, disjoint from second.
+    let dependent = unsafe {
+        device.submit(std::slice::from_ref(&first), move |_, buffers| {
+            let buffer = buffers.first().ok_or(Error::Range)?;
+            std::ptr::write_bytes(buffer.as_ptr(), 9, buffer.len());
+            dependent_tx.send(()).map_err(|_| Error::Closed)
+        })
+    }?;
+    let (independent_tx, independent_rx) = mpsc::channel();
+    let (release_second, gate_second) = mpsc::channel();
+    // SAFETY: another independently leased reference allocation.
+    let independent = unsafe {
+        device.submit(std::slice::from_ref(&second), move |backend, buffers| {
+            let buffer = buffers.first().ok_or(Error::Range)?;
+            std::ptr::write_bytes(buffer.as_ptr(), 7, buffer.len());
+            backend.fence = Some(gate_second);
+            independent_tx.send(backend.slot).map_err(|_| Error::Closed)
+        })
+    }?;
+    let second_slot = independent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| Error::Closed)?;
+    assert_ne!(first_slot, second_slot);
+    release_second.send(Ok(())).map_err(|_| Error::Closed)?;
+    independent.wait()?;
+    assert_eq!(dependent_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    // A read queued after the dependent write must observe its result,
+    // while host IO on the independent allocation can finish immediately.
+    let read = device.read(&first, |b| Ok(b.iter().all(|&x| x == 9)))?;
+    assert_eq!(
+        device
+            .read(&second, |b| Ok(b.iter().all(|&x| x == 7)))?
+            .wait(),
+        Ok(true)
+    );
+    drop(first);
+    drop(pending);
+    release.send(Ok(())).map_err(|_| Error::Closed)?;
+    dependent.wait()?;
+    assert!(read.wait()?);
+    dependent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| Error::Closed)?;
+    let statistics = device.statistics()?.wait()?;
+    assert_eq!(statistics.streams, 3);
+    assert!(statistics.peak_in_flight >= 2);
+    drop(second);
+    device.shutdown()
+}
+
+#[test]
+fn failed_fence_poisoning_preserves_dependency_order() -> Result<()> {
+    let device = device(64, 8)?;
+    let buffer = device.allocate(64, Placement::HostDevice)?.wait()?;
+    let (release, gate) = mpsc::channel();
+    let (issued, seen) = mpsc::channel();
+    // SAFETY: reference operation only sets a controllable fence.
+    let failed = unsafe {
+        device.submit(std::slice::from_ref(&buffer), move |backend, _| {
+            backend.fence = Some(gate);
+            issued.send(()).map_err(|_| Error::Closed)
+        })
+    }?;
+    seen.recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| Error::Closed)?;
+    let (executed, observed) = mpsc::channel();
+    // SAFETY: dependent command cannot start before the earlier fence.
+    let later = unsafe {
+        device.submit(std::slice::from_ref(&buffer), move |_, _| {
+            executed.send(()).map_err(|_| Error::Closed)
+        })
+    }?;
+    release
+        .send(Err(Error::Driver("mock completion failure".into())))
+        .map_err(|_| Error::Closed)?;
+    assert_eq!(
+        failed.wait(),
+        Err(Error::Driver("mock completion failure".into()))
+    );
+    assert_eq!(later.wait(), Err(Error::Closed));
+    assert_ne!(observed.try_recv(), Ok(()));
+    drop(buffer);
+    device.shutdown()
+}
+
+#[test]
+fn shutdown_quarantines_an_owner_when_driver_cannot_confirm_quiescence() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let witness = Arc::clone(&destroyed);
+    let device = Device::open(
+        Limits {
+            memory: Memory {
+                host: 64,
+                device: 64,
+            },
+            pending: 4,
+            streams: 2,
+        },
+        move |_| {
+            let mut reference = Reference::new();
+            reference.drop_signal = Some(witness);
+            Ok(reference)
+        },
+    )?;
+    let buffer = device.allocate(64, Placement::HostDevice)?.wait()?;
+    let (release, gate) = mpsc::channel();
+    // SAFETY: the mock has no real pending native memory access. It returns
+    // the same failures as a driver that cannot prove quiescence.
+    let failed = unsafe {
+        device.submit(std::slice::from_ref(&buffer), move |backend, _| {
+            backend.drain_failure = true;
+            backend.fence = Some(gate);
+            Ok(())
+        })
+    }?;
+    release
+        .send(Err(Error::Driver("fence failed".into())))
+        .map_err(|_| Error::Closed)?;
+    assert_eq!(failed.wait(), Err(Error::Driver("fence failed".into())));
+    drop(buffer);
+    assert_eq!(
+        device.shutdown(),
+        Err(Error::Driver("quiescence unconfirmed".into()))
+    );
+    assert!(!destroyed.load(Ordering::Acquire));
     Ok(())
 }
