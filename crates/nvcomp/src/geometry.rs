@@ -28,6 +28,8 @@ pub struct Geometry {
     pub frame_bytes: usize,
     pub workload: Workload,
     pub encoded_bound: usize,
+    pub plain_alignment: usize,
+    pub encoded_alignment: usize,
     pub plain_stride: usize,
     pub encoded_stride: usize,
     pub encode_scratch: usize,
@@ -107,11 +109,13 @@ impl Geometry {
         {
             return Err(Error::Unsupported);
         }
+        let plain_alignment = encode.input.max(decode.output).max(16);
+        let encoded_alignment = encode.output.max(decode.input).max(16);
         let plain_stride = frame_bytes
-            .checked_next_multiple_of(encode.input.max(decode.output).max(16))
+            .checked_next_multiple_of(plain_alignment)
             .ok_or(Error::Range)?;
         let encoded_stride = bound
-            .checked_next_multiple_of(encode.output.max(decode.input).max(16))
+            .checked_next_multiple_of(encoded_alignment)
             .ok_or(Error::Range)?;
         // Vendor release notes identify a 1.5x async scratch workaround for
         // high-level Zstd 1.5.6 output. The trusted decoder is still limited
@@ -124,6 +128,8 @@ impl Geometry {
             frame_bytes,
             workload,
             encoded_bound: bound,
+            plain_alignment,
+            encoded_alignment,
             plain_stride,
             encoded_stride,
             encode_scratch,
@@ -246,6 +252,8 @@ mod tests {
             frame_bytes: 64,
             workload: Workload::Both,
             encoded_bound: 128,
+            plain_alignment: 16,
+            encoded_alignment: 16,
             plain_stride: 64,
             encoded_stride: 128,
             encode_scratch: 0,

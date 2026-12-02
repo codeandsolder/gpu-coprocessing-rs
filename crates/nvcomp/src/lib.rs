@@ -12,7 +12,7 @@ use gpu_coprocessing::{
     TransferDirection,
     cuda::{Allocation, Cuda},
 };
-use std::{marker::PhantomData, path::Path};
+use std::{marker::PhantomData, ops::Range, path::Path};
 
 pub use geometry::MAX_FRAME_BYTES;
 
@@ -117,6 +117,57 @@ struct Frame {
     encoded: usize,
 }
 
+struct Plan {
+    frames: Vec<Frame>,
+    plain: Vec<Range<usize>>,
+    encoded: Vec<Range<usize>>,
+}
+
+fn packed_ranges(
+    lengths: impl IntoIterator<Item = usize>,
+    alignment: usize,
+) -> Result<Vec<Range<usize>>> {
+    let mut end = 0_usize;
+    lengths
+        .into_iter()
+        .map(|len| {
+            let start = end
+                .checked_next_multiple_of(alignment)
+                .ok_or(Error::Range)?;
+            end = start.checked_add(len).ok_or(Error::Range)?;
+            Ok(start..end)
+        })
+        .collect()
+}
+
+impl Plan {
+    fn new(frames: Vec<Frame>, geometry: Geometry, direction: Direction) -> Result<Self> {
+        let plain = packed_ranges(frames.iter().map(|f| f.plain), geometry.plain_alignment)?;
+        let encoded = if direction.decode() {
+            packed_ranges(frames.iter().map(|f| f.encoded), geometry.encoded_alignment)?
+        } else {
+            // Output lengths are unknown at encode time; reserve bounded slots.
+            packed_ranges(
+                frames.iter().map(|_| geometry.encoded_bound),
+                geometry.encoded_alignment,
+            )?
+        };
+        Ok(Self {
+            frames,
+            plain,
+            encoded,
+        })
+    }
+
+    fn input(&self, direction: Direction) -> &[Range<usize>] {
+        if direction.decode() {
+            &self.encoded
+        } else {
+            &self.plain
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Direction {
     Encode,
@@ -126,20 +177,6 @@ enum Direction {
 impl Direction {
     const fn decode(self) -> bool {
         matches!(self, Self::Decode)
-    }
-
-    const fn input(self, frame: Frame) -> usize {
-        match self {
-            Self::Encode => frame.plain,
-            Self::Decode => frame.encoded,
-        }
-    }
-
-    const fn output_stride(self, geometry: Geometry) -> usize {
-        match self {
-            Self::Encode => geometry.encoded_stride,
-            Self::Decode => geometry.plain_stride,
-        }
     }
 }
 
@@ -199,6 +236,30 @@ impl Batch {
         input.fill(fill).await
     }
 
+    /// Prepare packed pinned input for known-valid, independent Zstd frames.
+    /// Each pair is (encoded bytes, exact decoded bytes). The caller can
+    /// read compressed files directly into the returned frame slices.
+    ///
+    /// # Safety
+    /// Every frame supplied to the lease before finish must be known valid,
+    /// dictionary-free, supported by nvCOMP 5.3 and have the specified
+    /// decoded length. Do not prepare arbitrary network input or infer
+    /// validity from the outer frame header or decoded content hash.
+    ///
+    /// # Errors
+    /// Returns geometry, allocation or mapping errors.
+    pub async unsafe fn prepare_decompress_trusted(
+        &mut self,
+        lengths: &[(usize, usize)],
+    ) -> Result<Input<'_>> {
+        self.check_count(lengths.len())?;
+        let frames = lengths
+            .iter()
+            .map(|&(encoded, plain)| Frame { plain, encoded })
+            .collect();
+        self.prepare(Direction::Decode, frames).await
+    }
+
     /// Decompress independently encoded, already validated standard Zstd
     /// frames. Each pair is (encoded bytes, exact decoded bytes).
     ///
@@ -217,12 +278,8 @@ impl Batch {
         lengths: &[(usize, usize)],
         fill: impl FnMut(usize, &mut [u8]) -> Result<()>,
     ) -> Result<Output<'_>> {
-        self.check_count(lengths.len())?;
-        let frames = lengths
-            .iter()
-            .map(|&(encoded, plain)| Frame { plain, encoded })
-            .collect();
-        self.prepare(Direction::Decode, frames)
+        // SAFETY: the caller supplies the same trusted-input contract.
+        unsafe { self.prepare_decompress_trusted(lengths) }
             .await?
             .fill(fill)
             .await
@@ -252,34 +309,38 @@ impl Batch {
                 return Err(Error::Range);
             }
         }
-        let (input, stride) = if direction.decode() {
-            (&self.encoded, geometry.encoded_stride)
+        let plan = Plan::new(frames, geometry, direction)?;
+        let buffer = if direction.decode() {
+            &self.encoded
         } else {
-            (&self.plain, geometry.plain_stride)
+            &self.plain
         };
-        let regions = frames
-            .iter()
-            .enumerate()
-            .map(|(index, frame)| Region::new(input, index * stride, direction.input(*frame)))
-            .collect::<Result<Vec<_>>>()?;
-        let mapping = self.device.map(&regions, HostAccess::Overwrite)?.await?;
+        let end = plan.input(direction).last().ok_or(Error::Range)?.end;
+        let mapping = self
+            .device
+            .map(&[Region::new(buffer, 0, end)?], HostAccess::Overwrite)?
+            .await?;
         Ok(Input {
             arena: self,
             mapping,
             direction,
-            frames,
+            plan,
         })
     }
 
     async fn execute(
         &mut self,
         direction: Direction,
-        frames: Vec<Frame>,
+        plan: Plan,
         input: HostBatch<Cuda>,
     ) -> Result<Output<'_>> {
         let geometry = self.geometry;
-        let expected = frames.iter().map(|frame| frame.plain).collect::<Vec<_>>();
-        let count = frames.len();
+        let expected = plan
+            .frames
+            .iter()
+            .map(|frame| frame.plain)
+            .collect::<Vec<_>>();
+        let count = plan.frames.len();
         let api = self.api;
         let descriptors = Descriptors::new(count)?;
         let buffers = [
@@ -295,8 +356,17 @@ impl Batch {
         };
         // For decode the exact output lengths are known already. Include
         // their ranges in the same DMA batch as size and status readback.
+        let output_ranges = if direction.decode() {
+            plan.plain.clone()
+        } else {
+            plan.encoded.clone()
+        };
         let mut readback = if direction.decode() {
-            self.output_regions(direction, &expected)?
+            vec![Region::new(
+                &self.plain,
+                0,
+                output_ranges.last().ok_or(Error::Range)?.end,
+            )?]
         } else {
             Vec::new()
         };
@@ -304,12 +374,7 @@ impl Batch {
         readback.push(Region::new(
             &self.metadata,
             size_offset,
-            descriptors.words(),
-        )?);
-        readback.push(Region::new(
-            &self.metadata,
-            descriptors.statuses,
-            count * 4,
+            descriptors.bytes - size_offset,
         )?);
         // SAFETY: the four arenas are distinct and exclusively scheduled.
         // All lengths/strides were validated, the vendor library is retained
@@ -317,21 +382,15 @@ impl Batch {
         let ((), mapping) = unsafe {
             self.device
                 .submit_mapped_readback(input, &buffers, &readback, move |cuda, buffers| {
-                    submit(
-                        cuda,
-                        buffers,
-                        api,
-                        geometry,
-                        descriptors,
-                        direction,
-                        &frames,
-                    )
+                    submit(cuda, buffers, api, geometry, descriptors, direction, &plan)
                 })
         }?
         .await?;
+        let meta = mapping.bytes(metadata_index)?;
         let sizes = result_sizes(
-            mapping.bytes(metadata_index)?,
-            mapping.bytes(metadata_index + 1)?,
+            meta.get(..descriptors.words()).ok_or(Error::Range)?,
+            meta.get(descriptors.statuses - size_offset..)
+                .ok_or(Error::Range)?,
             &expected,
             direction,
             geometry.encoded_bound,
@@ -342,49 +401,43 @@ impl Batch {
             // Encoding needs one additional transfer once sizes are known;
             // download only actual frame bytes, never padded slots.
             drop(mapping.release()?);
-            self.device
-                .map(&self.output_regions(direction, &sizes)?, HostAccess::Read)?
-                .await?
+            let regions = output_ranges
+                .iter()
+                .zip(sizes)
+                .map(|(range, len)| Region::new(&self.encoded, range.start, len))
+                .collect::<Result<Vec<_>>>()?;
+            self.device.map(&regions, HostAccess::Read)?.await?
         };
         Ok(Output {
             mapping,
             count,
+            packed: if direction.decode() {
+                Some(output_ranges)
+            } else {
+                None
+            },
             arena: PhantomData,
         })
-    }
-
-    fn output_regions(&self, direction: Direction, sizes: &[usize]) -> Result<Vec<Region<Cuda>>> {
-        let buffer = if direction.decode() {
-            &self.plain
-        } else {
-            &self.encoded
-        };
-        let stride = direction.output_stride(self.geometry);
-        sizes
-            .iter()
-            .enumerate()
-            .map(|(index, &len)| Region::new(buffer, index * stride, len))
-            .collect()
     }
 }
 
 /// Exclusive host input lease, borrowing a reusable arena.
 ///
 /// Callers may fill these regions off the GPU submission lane. The safe
-/// constructor produces compression inputs only; trusted decode uses the
-/// explicitly unsafe convenience API.
+/// constructor produces compression inputs only; trusted decode requires
+/// the explicitly unsafe preparation or convenience API.
 pub struct Input<'a> {
     arena: &'a mut Batch,
     mapping: HostBatch<Cuda>,
     direction: Direction,
-    frames: Vec<Frame>,
+    plan: Plan,
 }
 
 impl<'a> Input<'a> {
     /// Number of exact input regions.
     #[must_use = "Use the input count to iterate over frames"]
     pub fn len(&self) -> usize {
-        self.mapping.len()
+        self.plan.frames.len()
     }
 
     /// Whether this input lease is empty.
@@ -398,16 +451,33 @@ impl<'a> Input<'a> {
     /// # Errors
     /// Returns Range for an invalid frame index.
     pub fn frame_mut(&mut self, index: usize) -> Result<&mut [u8]> {
-        self.mapping.bytes_mut(index)
+        let range = self
+            .plan
+            .input(self.direction)
+            .get(index)
+            .ok_or(Error::Range)?
+            .clone();
+        self.mapping
+            .bytes_mut(0)?
+            .get_mut(range)
+            .ok_or(Error::Range)
     }
 
     /// Submit input upload, codec and known-size readback together.
     ///
     /// # Errors
     /// Returns native, admission, status or readback errors.
-    pub async fn finish(self) -> Result<Output<'a>> {
+    pub async fn finish(mut self) -> Result<Output<'a>> {
+        // Alignment gaps are part of the transfer but not exposed as frames.
+        // Initialize them explicitly before upload.
+        let bytes = self.mapping.bytes_mut(0)?;
+        let mut end = 0;
+        for range in self.plan.input(self.direction) {
+            bytes.get_mut(end..range.start).ok_or(Error::Range)?.fill(0);
+            end = range.end;
+        }
         self.arena
-            .execute(self.direction, self.frames, self.mapping)
+            .execute(self.direction, self.plan, self.mapping)
             .await
     }
 
@@ -429,6 +499,7 @@ impl<'a> Input<'a> {
 pub struct Output<'a> {
     mapping: HostBatch<Cuda>,
     count: usize,
+    packed: Option<Vec<Range<usize>>>,
     arena: PhantomData<&'a mut Batch>,
 }
 
@@ -453,7 +524,12 @@ impl Output<'_> {
         if index >= self.count {
             return Err(Error::Range);
         }
-        self.mapping.bytes(index)
+        if let Some(ranges) = &self.packed {
+            let range = ranges.get(index).ok_or(Error::Range)?.clone();
+            self.mapping.bytes(0)?.get(range).ok_or(Error::Range)
+        } else {
+            self.mapping.bytes(index)
+        }
     }
 
     /// Return the arena's read mapping to the runtime.
@@ -518,8 +594,7 @@ fn pointer(allocation: &Allocation, offset: usize) -> Result<*mut std::ffi::c_vo
 fn fill_descriptors(
     bytes: &mut [u8],
     layout: Descriptors,
-    geometry: Geometry,
-    frames: &[Frame],
+    plan: &Plan,
     plain: &Allocation,
     encoded: &Allocation,
 ) -> Result<()> {
@@ -528,13 +603,13 @@ fn fill_descriptors(
         .get_mut(layout.statuses..layout.bytes)
         .ok_or(Error::Range)?
         .fill(0xff);
-    for (index, frame) in frames.iter().enumerate() {
+    for (index, frame) in plan.frames.iter().enumerate() {
         let at = index * 8;
-        Descriptors::write_word(bytes, at, address(plain, index * geometry.plain_stride)?)?;
+        Descriptors::write_word(bytes, at, address(plain, plan.plain[index].start)?)?;
         Descriptors::write_word(
             bytes,
             layout.encoded_ptrs + at,
-            address(encoded, index * geometry.encoded_stride)?,
+            address(encoded, plan.encoded[index].start)?,
         )?;
         Descriptors::write_word(
             bytes,
@@ -557,12 +632,12 @@ fn submit(
     geometry: Geometry,
     layout: Descriptors,
     direction: Direction,
-    frames: &[Frame],
+    plan: &Plan,
 ) -> Result<()> {
     let [plain, encoded, metadata, scratch] = buffers else {
         return Err(Error::Range);
     };
-    if layout.bytes > metadata.len() || layout.count != frames.len() {
+    if layout.bytes > metadata.len() || layout.count != plan.frames.len() {
         return Err(Error::Range);
     }
     // SAFETY: the native callback exclusively owns metadata, all previous
@@ -572,7 +647,7 @@ fn submit(
         let host = cuda.host_pointer(metadata)?;
         std::slice::from_raw_parts_mut(host.as_ptr(), layout.bytes)
     };
-    fill_descriptors(bytes, layout, geometry, frames, plain, encoded)?;
+    fill_descriptors(bytes, layout, plan, plain, encoded)?;
     // SAFETY: exact valid metadata range; ordered on the selected CUDA
     // stream before the vendor kernel, and all arenas remain reserved.
     unsafe {
@@ -631,6 +706,16 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_ranges_preserve_alignment_and_reject_overflow() -> Result<()> {
+        assert_eq!(
+            packed_ranges([1, 16, 17, 7], 16)?,
+            vec![0..1, 16..32, 32..49, 64..71]
+        );
+        assert_eq!(packed_ranges([usize::MAX, 1], 16), Err(Error::Range));
+        Ok(())
+    }
+
     #[test]
     fn status_and_size_checks_reject_partial_results() {
         let sizes = [4_u64.to_ne_bytes(), 5_u64.to_ne_bytes()].concat();

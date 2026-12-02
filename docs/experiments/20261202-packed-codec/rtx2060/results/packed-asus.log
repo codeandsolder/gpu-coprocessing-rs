@@ -1,0 +1,8 @@
+wait strategy,frame,wall_ms,process_cpu_ms,caller_cpu_ms
+event,32768,17.76291,0.28795,0.23139
+sleep_query,32768,17.85547,0.57447,0.56251
+callback,32768,17.8051,0.36623,0.18209
+wait strategy,frame,wall_ms,process_cpu_ms,caller_cpu_ms
+event,65536,21.62816,0.28527,0.22218
+sleep_query,65536,21.40024,0.72165,0.69634
+callback,65536,21.08815,0.38951,0.21924

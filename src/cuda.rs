@@ -5,7 +5,12 @@ use crate::{
     TransferDirection,
 };
 use libloading::Library;
-use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    time::Duration,
+};
 
 type Handle = *mut c_void;
 type Status = i32;
@@ -57,7 +62,8 @@ struct Api {
     event_create: unsafe extern "C" fn(*mut Handle, u32) -> Status,
     event_destroy: Unary,
     event_record: unsafe extern "C" fn(Handle, Handle) -> Status,
-    event_sync: Unary,
+    host_func: unsafe extern "C" fn(Handle, unsafe extern "C" fn(Handle), Handle) -> Status,
+    stream_query: Unary,
     event_query: Unary,
     alloc: unsafe extern "C" fn(*mut u64, usize) -> Status,
     free: DeviceFree,
@@ -107,7 +113,8 @@ impl Api {
                 event_create: symbol!("cuEventCreate"),
                 event_destroy: symbol!("cuEventDestroy_v2"),
                 event_record: symbol!("cuEventRecord"),
-                event_sync: symbol!("cuEventSynchronize"),
+                host_func: symbol!("cuLaunchHostFunc"),
+                stream_query: symbol!("cuStreamQuery"),
                 event_query: symbol!("cuEventQuery"),
                 alloc: symbol!("cuMemAlloc_v2"),
                 free: symbol!("cuMemFree_v2"),
@@ -129,10 +136,46 @@ impl Api {
     }
 }
 
+// A stable, per-slot notification cell. The callback never calls CUDA
+// and owns no resources whose destruction might call CUDA.
+#[derive(Default)]
+struct Signal {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Signal {
+    fn reset(&self) {
+        *self.ready.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn notify(&self) {
+        let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        *ready = true;
+        self.changed.notify_one();
+    }
+
+    fn wait(&self) -> bool {
+        let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        let (ready, _) = self
+            .changed
+            .wait_timeout_while(ready, Duration::from_millis(10), |ready| !*ready)
+            .unwrap_or_else(PoisonError::into_inner);
+        *ready
+    }
+}
+
+unsafe extern "C" fn notify_slot(user: Handle) {
+    // SAFETY: the slot retains the Arc until the stream drains; failed
+    // drain quarantines the entire backend. The cell is synchronized.
+    unsafe { &*user.cast::<Signal>() }.notify();
+}
+
 struct Slot {
     api: Arc<Api>,
     stream: Handle,
     event: Handle,
+    signal: Arc<Signal>,
 }
 
 impl Slot {
@@ -141,6 +184,7 @@ impl Slot {
             api,
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
+            signal: Arc::new(Signal::default()),
         };
         // SAFETY: the owner has made the retained CUDA context current.
         unsafe {
@@ -178,20 +222,51 @@ impl Drop for Slot {
 struct Fence {
     api: Arc<Api>,
     context: Handle,
+    stream: Handle,
     event: Handle,
+    signal: Arc<Signal>,
 }
 
-// SAFETY: the native CUDA driver supports waiting for an event on another
-// host thread with the owning context current. The scheduler retains the
-// context and exclusively reserves the event until the wait returns.
+// SAFETY: retained context/event/stream remain live and exclusively
+// reserved until the waiter completes. Signal is thread-safe.
 unsafe impl Send for Fence {}
 
 impl Fence {
+    fn wait_current(&self) -> Result<()> {
+        loop {
+            let notified = self.signal.wait();
+            // SAFETY: the owning context is current, and both native
+            // handles are retained for the whole wait. A timeout checks
+            // driver errors because host functions may be skipped on loss.
+            let status = unsafe { (self.api.event_query)(self.event) };
+            match status {
+                0 if notified => return Ok(()),
+                0 | CUDA_ERROR_NOT_READY => {}
+                status => return check(status),
+            }
+            // SAFETY: same retained stream and context. This is a failure
+            // probe, not the normal completion path.
+            let status = unsafe { (self.api.stream_query)(self.stream) };
+            if status != 0 && status != CUDA_ERROR_NOT_READY {
+                return check(status);
+            }
+            // A completed stream guarantees its callback no longer touches
+            // this signal. The event remains the completion/error authority.
+            if status == 0 {
+                // SAFETY: retained event and current context.
+                return check(unsafe { (self.api.event_query)(self.event) });
+            }
+            if notified {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }
+
     fn wait(self) -> Result<()> {
-        // SAFETY: retained context/event are live for the complete wait.
+        // SAFETY: retained context and fence are live for the complete wait.
         unsafe {
             check((self.api.current)(self.context))?;
-            let result = check((self.api.event_sync)(self.event));
+            let result = self.wait_current();
             let reset = check((self.api.current)(std::ptr::null_mut()));
             result.and(reset)
         }
@@ -204,6 +279,7 @@ pub struct Cuda {
     device: i32,
     context: Handle,
     slots: Vec<Slot>,
+    selected: usize,
     stream: Handle,
     event: Handle,
     shared: bool,
@@ -337,6 +413,7 @@ impl Cuda {
             device,
             context,
             slots: Vec::new(),
+            selected: 0,
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
             shared: integrated != 0 && mapping != 0,
@@ -370,6 +447,32 @@ impl Cuda {
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn context(&self) -> Handle {
         self.context
+    }
+
+    fn record_fence(&self) -> Result<Option<Fence>> {
+        let slot = &self.slots[self.selected];
+        // SAFETY: selected slot exclusively owns a live stream/event.
+        unsafe {
+            check((self.api.event_record)(self.event, self.stream))?;
+            match (self.api.event_query)(self.event) {
+                0 => return Ok(None),
+                CUDA_ERROR_NOT_READY => {}
+                status => check(status)?,
+            }
+            slot.signal.reset();
+            check((self.api.host_func)(
+                self.stream,
+                notify_slot,
+                Arc::as_ptr(&slot.signal).cast_mut().cast(),
+            ))?;
+        }
+        Ok(Some(Fence {
+            api: Arc::clone(&self.api),
+            context: self.context,
+            stream: self.stream,
+            event: self.event,
+            signal: Arc::clone(&slot.signal),
+        }))
     }
 
     const fn reserve(&self, bytes: usize, host_bytes: usize, available: Memory) -> Result<Memory> {
@@ -511,9 +614,10 @@ unsafe impl Backend for Cuda {
     ) -> Result<()> {
         // Validate every region before submitting any work. The runtime
         // excludes overlapping ranges, so copies within the batch are independent.
-        let mut destinations = Vec::with_capacity(regions.len());
-        let mut sources = Vec::with_capacity(regions.len());
-        let mut sizes = Vec::with_capacity(regions.len());
+        let mut destinations: Vec<u64> = Vec::with_capacity(regions.len());
+        let mut sources: Vec<u64> = Vec::with_capacity(regions.len());
+        let mut sizes: Vec<usize> = Vec::with_capacity(regions.len());
+        let mut previous = None;
         for region in regions {
             let allocation = region.allocation;
             let host = Self::pointer(allocation)?;
@@ -539,14 +643,27 @@ unsafe impl Backend for Cuda {
                 TransferDirection::Upload => (device, host),
                 TransferDirection::Download => (host, device),
             };
-            destinations.push(destination);
-            sources.push(source);
-            sizes.push(region.len);
+            if let (Some(last_dst), Some(last_src), Some(last_size)) =
+                (destinations.last(), sources.last(), sizes.last_mut())
+                && previous == Some(std::ptr::from_ref(allocation))
+                && last_dst.checked_add(u64::try_from(*last_size).map_err(|_| Error::Range)?)
+                    == Some(destination)
+                && last_src.checked_add(u64::try_from(*last_size).map_err(|_| Error::Range)?)
+                    == Some(source)
+            {
+                *last_size = last_size.checked_add(region.len).ok_or(Error::Range)?;
+            } else {
+                destinations.push(destination);
+                sources.push(source);
+                sizes.push(region.len);
+            }
+            previous = Some(std::ptr::from_ref(allocation));
         }
         if sizes.is_empty() {
             return Ok(());
         }
-        if self.unified_addressing
+        if sizes.len() > 1
+            && self.unified_addressing
             && let Some(batch) = self.api.batch
         {
             let mut attributes = CopyAttributes {
@@ -609,27 +726,16 @@ unsafe impl Backend for Cuda {
 
     unsafe fn select_slot(&mut self, index: usize) {
         // The runtime's validated slot index is the only caller.
+        self.selected = index;
         let slot = &self.slots[index];
         self.stream = slot.stream;
         self.event = slot.event;
     }
 
     unsafe fn seal(&mut self) -> Result<Option<FenceWait>> {
-        // SAFETY: selected slot exclusively owns a live stream and event.
-        unsafe {
-            check((self.api.event_record)(self.event, self.stream))?;
-            match (self.api.event_query)(self.event) {
-                0 => return Ok(None),
-                CUDA_ERROR_NOT_READY => {}
-                status => check(status)?,
-            }
-        }
-        let fence = Fence {
-            api: Arc::clone(&self.api),
-            context: self.context,
-            event: self.event,
-        };
-        Ok(Some(Box::new(move || fence.wait())))
+        Ok(self
+            .record_fence()?
+            .map(|fence| Box::new(move || fence.wait()) as FenceWait))
     }
 
     unsafe fn drain(&mut self) -> Result<()> {
@@ -647,16 +753,8 @@ unsafe impl Backend for Cuda {
     }
 
     unsafe fn finish(&mut self) -> Result<()> {
-        // SAFETY: event and stream belong to the current context. Blocking
-        // event synchronization sleeps rather than polling the device.
-        unsafe {
-            let result = check((self.api.event_record)(self.event, self.stream))
-                .and_then(|()| check((self.api.event_sync)(self.event)));
-            if result.is_err() {
-                let _ = (self.api.stream_sync)(self.stream);
-            }
-            result
-        }
+        self.record_fence()?
+            .map_or(Ok(()), |fence| fence.wait_current())
     }
 }
 
@@ -669,5 +767,26 @@ impl Drop for Cuda {
             let _ = (self.api.current)(std::ptr::null_mut());
             let _ = (self.api.release)(self.device);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_survives_early_completion_and_slot_reuse() {
+        let signal = Signal::default();
+        signal.notify();
+        assert!(signal.wait());
+        signal.reset();
+        assert!(!signal.wait());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| signal.notify());
+            assert!(handle.join().is_ok());
+        });
+        assert!(signal.wait());
+        signal.reset();
+        assert!(!signal.wait());
     }
 }

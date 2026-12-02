@@ -1,0 +1,3 @@
+gpu,driver,stream,tiles,out_bytes,cpu1_ms,vkdeflate_ms,khronos_ms,vkdeflate_ok,khronos_ok
+AMD Radeon Graphics (RADV RENOIR),radv Mesa 26.3.1-arch3.4,cas-l1,384,25165824,786.98,31.375,,1,
+AMD Radeon Graphics (RADV RENOIR),radv Mesa 26.3.1-arch3.4,cas-l6,384,25165824,285.98,31.049,,1,

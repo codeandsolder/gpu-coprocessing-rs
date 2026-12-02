@@ -1,0 +1,1 @@
+pipeline backend=vulkan streams=3 native_queues=4 peak=3 payload_mib=96 seconds=0.077554
