@@ -83,6 +83,7 @@ struct Api {
     module_function: unsafe extern "C" fn(*mut Handle, Handle, *const std::ffi::c_char) -> Status,
     launch_kernel: LaunchKernel,
     event_query: Unary,
+    event_sync: Unary,
     alloc: unsafe extern "C" fn(*mut u64, usize) -> Status,
     free: DeviceFree,
     host_alloc: unsafe extern "C" fn(*mut Handle, usize, u32) -> Status,
@@ -138,6 +139,7 @@ impl Api {
                 module_function: symbol!("cuModuleGetFunction"),
                 launch_kernel: symbol!("cuLaunchKernel"),
                 event_query: symbol!("cuEventQuery"),
+                event_sync: symbol!("cuEventSynchronize"),
                 alloc: symbol!("cuMemAlloc_v2"),
                 free: symbol!("cuMemFree_v2"),
                 host_alloc: symbol!("cuMemHostAlloc"),
@@ -242,12 +244,25 @@ impl Drop for Slot {
     }
 }
 
+/// Host-side CUDA fence wait strategy. No strategy changes stream ordering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompletionMode {
+    /// Driver host-function notification, followed by event verification.
+    #[default]
+    Callback,
+    /// Blocking CUDA event synchronization on the dedicated fence waiter.
+    Event,
+    /// Query the event with a bounded nonzero sleep between queries.
+    Poll(Duration),
+}
+
 struct Fence {
     api: Arc<Api>,
     context: Handle,
     stream: Handle,
     event: Handle,
     signal: Arc<Signal>,
+    mode: CompletionMode,
 }
 
 // SAFETY: retained context/event/stream remain live and exclusively
@@ -256,6 +271,23 @@ unsafe impl Send for Fence {}
 
 impl Fence {
     fn wait_current(&self) -> Result<()> {
+        match self.mode {
+            CompletionMode::Callback => self.wait_callback(),
+            // SAFETY: the retained event is recorded on the owning stream;
+            // this thread holds the current retained context.
+            CompletionMode::Event => check(unsafe { (self.api.event_sync)(self.event) }),
+            CompletionMode::Poll(interval) => loop {
+                // SAFETY: retained recorded event and current context.
+                match unsafe { (self.api.event_query)(self.event) } {
+                    0 => return Ok(()),
+                    CUDA_ERROR_NOT_READY => std::thread::sleep(interval),
+                    status => return check(status),
+                }
+            },
+        }
+    }
+
+    fn wait_callback(&self) -> Result<()> {
         loop {
             let notified = self.signal.wait();
             // SAFETY: the owning context is current, and both native
@@ -386,6 +418,7 @@ pub struct Cuda {
     stream: Handle,
     event: Handle,
     host_mapping: HostMapping,
+    completion: CompletionMode,
     host_import: bool,
     unified_addressing: bool,
 }
@@ -474,6 +507,16 @@ impl Cuda {
     /// # Errors
     /// Returns driver initialization failures.
     pub fn open(ordinal: u32) -> Result<Self> {
+        Self::open_with_completion(ordinal, CompletionMode::default())
+    }
+
+    /// Open with an explicitly selected native fence wait strategy.
+    /// # Errors
+    /// Returns initialization failures or a zero poll interval.
+    pub fn open_with_completion(ordinal: u32, completion: CompletionMode) -> Result<Self> {
+        if matches!(completion, CompletionMode::Poll(interval) if interval.is_zero()) {
+            return Err(Error::Range);
+        }
         let api = Arc::new(Api::load()?);
         let mut device = 0;
         let mut context = std::ptr::null_mut();
@@ -525,6 +568,7 @@ impl Cuda {
                 (true, false) => HostMapping::Discrete,
                 (true, true) => HostMapping::Shared,
             },
+            completion,
             host_import: host_import != 0,
             unified_addressing: unified_addressing != 0,
         };
@@ -636,12 +680,14 @@ impl Cuda {
                 CUDA_ERROR_NOT_READY => {}
                 status => check(status)?,
             }
-            slot.signal.reset();
-            check((self.api.host_func)(
-                self.stream,
-                notify_slot,
-                Arc::as_ptr(&slot.signal).cast_mut().cast(),
-            ))?;
+            if self.completion == CompletionMode::Callback {
+                slot.signal.reset();
+                check((self.api.host_func)(
+                    self.stream,
+                    notify_slot,
+                    Arc::as_ptr(&slot.signal).cast_mut().cast(),
+                ))?;
+            }
         }
         Ok(Some(Fence {
             api: Arc::clone(&self.api),
@@ -649,6 +695,7 @@ impl Cuda {
             stream: self.stream,
             event: self.event,
             signal: Arc::clone(&slot.signal),
+            mode: self.completion,
         }))
     }
 
