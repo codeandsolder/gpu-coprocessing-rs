@@ -227,3 +227,67 @@ fn optional_gpu_initialization_failure_leaves_cpu_path() -> Result<()> {
     assert_eq!(executor.statistics().gpu_failures, 1);
     Ok(())
 }
+
+#[test]
+fn a_slow_gpu_can_offload_later_frames_without_delaying_the_cpu_prefix() -> Result<()> {
+    let (cpu, cpu_rx) = mpsc::channel();
+    let (gpu, gpu_rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let executor = Executor::new(
+        limits(),
+        vec![
+            worker(Kind::Cpu, vec![sample(1, 100)], cpu, Some(gate), false)?,
+            worker(
+                Kind::Gpu,
+                vec![sample(1, 300), sample(4, 350)],
+                gpu,
+                None,
+                false,
+            )?,
+        ],
+    )?;
+    let results = submit(&executor, (1..=10).map(|i| request(i, None)).collect())?;
+    assert_eq!(recv(&cpu_rx)?, vec![1]);
+    let offloaded = recv(&gpu_rx)?;
+    assert_eq!(offloaded.len(), 4);
+    assert!(offloaded.iter().all(|&i| i > 2));
+    // Release every CPU request; results are still returned in input order.
+    for _ in 0..6 {
+        release.send(()).map_err(|_| Error::Closed)?;
+    }
+    for (index, completion) in results.into_iter().enumerate() {
+        let result = completion.wait()?;
+        let byte = u8::try_from(index + 1).map_err(|_| Error::Range)?;
+        assert_eq!(result.frame, EncodedFrame::Compressed(vec![byte]));
+    }
+    assert_eq!(executor.statistics().gpu_frames, 4);
+    Ok(())
+}
+
+#[test]
+fn faster_cpu_retirement_does_not_repeat_expensive_gpu_reviews() -> Result<()> {
+    let (cpu, _cpu_rx) = mpsc::channel();
+    let (gpu, _gpu_rx) = mpsc::channel();
+    let executor = Executor::new(
+        limits(),
+        vec![
+            worker(Kind::Cpu, vec![sample(1, 100)], cpu, None, false)?,
+            worker(
+                Kind::Gpu,
+                vec![sample(1, 5000), sample(4, 6000)],
+                gpu,
+                None,
+                false,
+            )?,
+        ],
+    )?;
+    let results = submit(&executor, (1..=10).map(|i| request(i, None)).collect())?;
+    for result in results {
+        assert_eq!(result.wait()?.kind, Kind::Cpu);
+    }
+    let stats = executor.statistics();
+    assert_eq!(stats.gpu_reviews, 1);
+    assert_eq!(stats.gpu_frames, 0);
+    assert_eq!(stats.cpu_frames, 10);
+    Ok(())
+}

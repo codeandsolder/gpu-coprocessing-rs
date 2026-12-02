@@ -57,8 +57,8 @@ impl Profile {
         self.covering(frames, frame_bytes).map(|s| s.service)
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.0.iter().map(|s| s.frames).max().unwrap_or_default()
+    pub(super) fn samples(&self) -> &[Sample] {
+        &self.0
     }
 
     pub(super) fn observe(
@@ -67,20 +67,29 @@ impl Profile {
         frame_bytes: usize,
         elapsed: Duration,
         weight: u32,
-    ) {
-        // Never train a larger geometry on a smaller request. Only exact
-        // geometry observations update its calibrated EWMA.
+    ) -> bool {
+        // A smaller observation may raise a covering estimate when the
+        // device slows down, but cannot lower a larger geometry estimate.
+        let Some(covering) = self.covering(frames, frame_bytes).copied() else {
+            return false;
+        };
+        let exact = covering.frames == frames && covering.frame_bytes == frame_bytes;
+        if !exact && elapsed <= covering.service {
+            return false;
+        }
         if let Some(s) = self
             .0
             .iter_mut()
-            .find(|s| s.frames == frames && s.frame_bytes == frame_bytes)
+            .find(|s| s.frames == covering.frames && s.frame_bytes == covering.frame_bytes)
         {
             s.service = s
                 .service
                 .saturating_sub(s.service / weight)
                 .saturating_add(elapsed / weight)
                 .max(Duration::from_nanos(1));
+            return s.service > covering.service;
         }
+        false
     }
 }
 

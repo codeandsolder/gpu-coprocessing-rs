@@ -125,14 +125,14 @@ impl Config {
 
 fn load(path: &Path, chunk: usize) -> Result<Vec<Box<[u8]>>> {
     let mut files = fs::read_dir(path)
-        .map_err(driver)?
-        .map(|e| e.map(|e| e.path()).map_err(driver))
+        .map_err(|error| driver(&error))?
+        .map(|e| e.map(|e| e.path()).map_err(|error| driver(&error)))
         .collect::<Result<Vec<_>>>()?;
     files.retain(|p| p.extension().is_some_and(|e| e == "bin"));
     files.sort_unstable();
     let mut frames = Vec::new();
     for path in files {
-        let bytes = fs::read(path).map_err(driver)?;
+        let bytes = fs::read(path).map_err(|error| driver(&error))?;
         frames.extend(bytes.chunks(chunk).map(|p| p.to_vec().into_boxed_slice()));
     }
     if frames.is_empty() {
@@ -141,7 +141,7 @@ fn load(path: &Path, chunk: usize) -> Result<Vec<Box<[u8]>>> {
     Ok(frames)
 }
 
-fn driver(error: std::io::Error) -> Error {
+fn driver(error: &std::io::Error) -> Error {
     Error::Driver(error.to_string())
 }
 
@@ -351,14 +351,19 @@ impl Summary {
     }
 }
 
-fn benchmark(label: &str, executor: Executor, corpus: &[Box<[u8]>], config: &Config) -> Result<()> {
-    Summary::collect(corpus, run(&executor, corpus, config)?)?;
+fn benchmark(
+    label: &str,
+    executor: &Executor,
+    corpus: &[Box<[u8]>],
+    config: &Config,
+) -> Result<()> {
+    Summary::collect(corpus, run(executor, corpus, config)?)?;
     let raw = corpus.iter().map(|f| f.len()).sum::<usize>();
     for round in 0..config.rounds {
         let before = executor.statistics();
         let cpu = cpu_time()?;
         let start = Instant::now();
-        let output = run(&executor, corpus, config)?;
+        let output = run(executor, corpus, config)?;
         let wall = start.elapsed();
         let cpu = cpu_time()?.checked_sub(cpu).ok_or(Error::Range)?;
         let after = executor.statistics();
@@ -371,7 +376,7 @@ fn benchmark(label: &str, executor: Executor, corpus: &[Box<[u8]>], config: &Con
             return Err(Error::Closed);
         }
         println!(
-            "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{}",
+            "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{}",
             corpus.len(),
             s.wire,
             wall.as_secs_f64(),
@@ -386,7 +391,8 @@ fn benchmark(label: &str, executor: Executor, corpus: &[Box<[u8]>], config: &Con
             after.gpu_batches - before.gpu_batches,
             after.peak_batch,
             after.late_frames - before.late_frames,
-            after.peak_bytes
+            after.peak_bytes,
+            after.gpu_reviews - before.gpu_reviews
         );
     }
     Ok(())
@@ -447,17 +453,17 @@ fn main() -> Result<()> {
         history_weight: 8,
     };
     println!(
-        "mode,round,frames,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,latency_p50_ms,latency_p95_ms,latency_p99_ms,dwell_p50_ms,dwell_p95_ms,dwell_p99_ms,gpu_frames,gpu_batches,peak_batch,late_frames,peak_bytes"
+        "mode,round,frames,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,latency_p50_ms,latency_p95_ms,latency_p99_ms,dwell_p50_ms,dwell_p95_ms,dwell_p99_ms,gpu_frames,gpu_batches,peak_batch,late_frames,peak_bytes,gpu_reviews"
     );
     benchmark(
         "cpu",
-        Executor::new(limits, workers(&config, &cpu, None)?)?,
+        &Executor::new(limits, workers(&config, &cpu, None)?)?,
         &corpus,
         &config,
     )?;
     benchmark(
         "mixed",
-        Executor::new(
+        &Executor::new(
             limits,
             workers(&config, &cpu, Some((&gpu, &device, codec)))?,
         )?,

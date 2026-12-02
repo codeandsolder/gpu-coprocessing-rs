@@ -70,7 +70,7 @@ pub struct Limits {
     pub frames: usize,
     /// Maximum individual frame length.
     pub frame_bytes: usize,
-    /// EWMA denominator for exact calibrated geometry observations (>= 1).
+    /// EWMA denominator for calibrated geometry observations (>= 1).
     pub history_weight: u32,
 }
 
@@ -124,6 +124,8 @@ pub struct Statistics {
     pub gpu_frames: u64,
     /// Number of successful GPU batches.
     pub gpu_batches: u64,
+    /// Number of full GPU admission reviews (not per-CPU-frame polling).
+    pub gpu_reviews: u64,
     /// Largest successful GPU batch.
     pub peak_batch: usize,
     /// GPU workers disabled after initialization or execution failure.
@@ -176,6 +178,8 @@ struct State {
     pending: VecDeque<Job>,
     stats: Statistics,
     closing: bool,
+    gpu_dirty: bool,
+    review_at: Instant,
 }
 
 struct Shared {
@@ -217,42 +221,76 @@ impl State {
             .collect()
     }
 
-    fn gpu_choice(&self, lane: &Lane, now: Instant) -> Vec<usize> {
+    fn projected_cpu(&self, now: Instant) -> Vec<Option<Instant>> {
         let mut cpu = self.cpu_available(now);
-        let mut candidate = Vec::new();
+        self.pending
+            .iter()
+            .map(|job| policy::cpu_finish(&mut cpu, std::iter::once(job.request.bytes.len())))
+            .collect()
+    }
+
+    fn gpu_choice(&self, lane: &Lane, now: Instant, projected: &[Option<Instant>]) -> Vec<usize> {
+        // A later frame can benefit from an idle GPU even when the first
+        // GPU-sized prefix would lose to CPU.
+        let latest = projected
+            .iter()
+            .copied()
+            .try_fold(now, |end, next| Some(end.max(next?)));
         let mut best = Vec::new();
-        let mut max_bytes = 0;
-        let mut latest: Option<Instant> = None;
-        let mut deadline = None;
-        let capacity = lane.profile.capacity();
-        for (index, job) in self.pending.iter().enumerate() {
-            if candidate.len() == capacity {
-                break;
-            }
-            let size = job.request.bytes.len();
-            // Include earlier CPU-only/urgent jobs in the projected queue.
-            let cpu_end = policy::cpu_finish(&mut cpu, std::iter::once(size));
-            let bytes = max_bytes.max(size);
-            let Some(service) = lane.profile.estimate(candidate.len() + 1, bytes) else {
+        let mut best_service = Duration::MAX;
+        for sample in lane.profile.samples() {
+            let Some(end) = policy::add(now, sample.service) else {
                 continue;
             };
-            let Some(end) = policy::add(now, service) else {
-                continue;
-            };
-            let due = earlier(deadline, job.request.deadline);
-            if due.is_some_and(|due| end > due) {
+            if latest.is_some_and(|last| last <= end) {
                 continue;
             }
-            candidate.push(index);
-            max_bytes = bytes;
-            deadline = due;
-            latest = match (latest, cpu_end) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (None, b) => b,
-                (a, None) => a,
-            };
-            if latest.is_none_or(|cpu_end| end < cpu_end) {
-                best.clone_from(&candidate);
+            // Every selected frame is predicted to finish earlier on GPU
+            // than in the CPU-only queue, and within its own deadline.
+            let mut candidate = self
+                .pending
+                .iter()
+                .zip(projected)
+                .enumerate()
+                .filter(|(_, (job, cpu_end))| {
+                    job.request.bytes.len() <= sample.frame_bytes
+                        && job.request.deadline.is_none_or(|due| end <= due)
+                        && cpu_end.is_none_or(|finish| end < finish)
+                })
+                .take(sample.frames)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            // An upper geometry may be only partly populated. Recheck its
+            // nearest calibrated service estimate if it is more conservative.
+            while !candidate.is_empty() {
+                let size = candidate
+                    .iter()
+                    .filter_map(|&i| self.pending.get(i))
+                    .map(|job| job.request.bytes.len())
+                    .max()
+                    .unwrap_or_default();
+                let Some(service) = lane.profile.estimate(candidate.len(), size) else {
+                    break;
+                };
+                let service = service.max(sample.service);
+                let Some(end) = policy::add(now, service) else {
+                    break;
+                };
+                let count = candidate.len();
+                candidate.retain(|&i| {
+                    self.pending[i]
+                        .request
+                        .deadline
+                        .is_none_or(|due| end <= due)
+                        && projected[i].is_none_or(|finish| end < finish)
+                });
+                if candidate.len() == count {
+                    if count > best.len() || (count == best.len() && service < best_service) {
+                        best_service = service;
+                        best = candidate;
+                    }
+                    break;
+                }
             }
         }
         best
@@ -275,12 +313,44 @@ impl State {
         self.lanes[lane].phase = Phase::Assigned(Assignment { jobs, ready });
     }
 
-    fn dispatch(&mut self, now: Instant) {
+    fn gpu_review(&mut self, now: Instant) -> Option<(usize, Vec<usize>)> {
+        let idle = self
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
+            .collect::<Vec<_>>();
+        if idle.is_empty() {
+            return None;
+        }
+        self.stats.gpu_reviews = self.stats.gpu_reviews.saturating_add(1);
+        let projected = self.projected_cpu(now);
+        let choice = idle
+            .iter()
+            .map(|&(i, l)| (i, self.gpu_choice(l, now, &projected)))
+            .filter(|(_, jobs)| !jobs.is_empty())
+            .max_by_key(|(_, jobs)| jobs.len());
+        if choice.is_none() {
+            // CPU retirement normally only shortens its projected queue.
+            // Reconsider after new work, GPU retirement, or slower observed
+            // CPU service. Rate-limit slowdown reviews by a measured GPU
+            // service interval, not a per-frame scan or timer thread.
+            let interval = idle
+                .iter()
+                .flat_map(|(_, l)| l.profile.samples())
+                .map(|s| s.service)
+                .min()
+                .unwrap_or_default();
+            self.review_at = policy::add(now, interval).unwrap_or(now);
+            self.gpu_dirty = false;
+        }
+        choice
+    }
+
+    fn dispatch(&mut self, now: Instant, force_gpu: bool) {
+        let mut review = force_gpu || (self.gpu_dirty && now >= self.review_at);
         while let Some(head) = self.pending.front() {
             let size = head.request.bytes.len();
-            // Start the quickest idle CPU for the head if it is faster than
-            // even a single GPU frame. This preserves prompt individual
-            // completions and keeps idle CPU cores useful during GPU batches.
             let cpu = self
                 .lanes
                 .iter()
@@ -288,32 +358,26 @@ impl State {
                 .filter(|(_, l)| l.kind == Kind::Cpu && matches!(l.phase, Phase::Idle))
                 .filter_map(|(i, l)| Some((i, l.profile.estimate(1, size)?)))
                 .min_by_key(|(_, time)| *time);
-            let gpu_single = self
-                .lanes
-                .iter()
-                .filter(|l| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
-                .filter_map(|l| l.profile.estimate(1, size))
-                .min();
+            let gpu_single = if review {
+                self.lanes
+                    .iter()
+                    .filter(|l| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
+                    .filter_map(|l| l.profile.estimate(1, size))
+                    .min()
+            } else {
+                None
+            };
+            // Prompt CPU work must not wait for a slower single GPU frame.
             if let Some((lane, time)) = cpu
                 && gpu_single.is_none_or(|gpu| time <= gpu)
             {
                 self.assign(lane, &[0], now);
                 continue;
             }
-            // Once CPU workers are occupied, compare the predicted CPU queue
-            // with useful batches. An urgent or unsupported frame does not
-            // block other blobs from using an otherwise idle GPU.
-            let gpu = self
-                .lanes
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
-                .map(|(i, l)| (i, self.gpu_choice(l, now)))
-                .filter(|(_, jobs)| !jobs.is_empty())
-                .max_by_key(|(_, jobs)| jobs.len());
-            if let Some((lane, jobs)) = gpu {
-                // If a CPU is still idle, do not delay the head behind a
-                // longer GPU batch merely because its throughput is higher.
+            if !review {
+                break;
+            }
+            if let Some((lane, jobs)) = self.gpu_review(now) {
                 let size = jobs
                     .iter()
                     .filter_map(|&i| self.pending.get(i))
@@ -331,10 +395,13 @@ impl State {
                 } else {
                     self.assign(lane, &jobs, now);
                 }
-            } else if let Some((lane, _)) = cpu {
-                self.assign(lane, &[0], now);
             } else {
-                break;
+                review = false;
+                if let Some((lane, _)) = cpu {
+                    self.assign(lane, &[0], now);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -379,12 +446,6 @@ impl State {
 
 const fn deadline_key(deadline: Option<Instant>) -> (bool, Option<Instant>) {
     (deadline.is_none(), deadline)
-}
-fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
 }
 fn max_frame(jobs: &[Job]) -> usize {
     jobs.iter()
@@ -434,6 +495,8 @@ impl Executor {
                 pending: VecDeque::new(),
                 stats: Statistics::default(),
                 closing: false,
+                gpu_dirty: false,
+                review_at: Instant::now(),
             }),
             changed: Condvar::new(),
         });
@@ -516,7 +579,7 @@ impl Executor {
                 completion
             })
             .collect();
-        state.dispatch(now);
+        state.dispatch(now, true);
         drop(state);
         self.shared.changed.notify_all();
         Ok(completions)
@@ -632,7 +695,7 @@ fn finish(
         for job in jobs {
             state.insert(job);
         }
-        state.dispatch(now);
+        state.dispatch(now, true);
         drop(state);
         shared.changed.notify_all();
         return true;
@@ -642,19 +705,22 @@ fn finish(
     }
     if result.is_ok() {
         let weight = state.limits.history_weight;
-        state.lanes[index].profile.observe(
+        let slowed = state.lanes[index].profile.observe(
             jobs.len(),
             max_frame(&jobs),
             now.saturating_duration_since(started),
             weight,
         );
+        if kind == Kind::Cpu && slowed {
+            state.gpu_dirty = true;
+        }
     }
     // Convert/destroy all plaintext before returning its admission credit.
     // Raw bypass moves it into the output rather than retaining a second copy.
     let deliveries = retire(jobs, result, kind, started, now);
     state.remove_accounting(&deliveries, started, now, kind);
     let abandoned = if state.has_cpu() {
-        state.dispatch(now);
+        state.dispatch(now, kind == Kind::Gpu || disable);
         Vec::new()
     } else {
         state.closing = true;
