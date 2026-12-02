@@ -75,7 +75,7 @@ impl HostMemory {
     /// Allocations are never empty.
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 
     /// Pointer for native import. Dereferencing requires the appropriate

@@ -80,7 +80,7 @@ impl<B: Backend> Region<B> {
     /// Regions are nonempty.
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 }
 

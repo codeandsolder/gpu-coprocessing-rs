@@ -293,7 +293,7 @@ impl Allocation {
     /// Allocations are nonempty.
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 
     fn host_buffer(&self) -> Result<&RawBuffer> {

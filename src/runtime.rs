@@ -388,8 +388,8 @@ impl<B: Backend> Buffer<B> {
     }
     /// Allocations are never empty.
     #[must_use = "Use the returned value or explicitly discard it"]
-    pub const fn is_empty(&self) -> bool {
-        false
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     /// Requested host/device access pattern.
     #[must_use = "Use the returned value or explicitly discard it"]
