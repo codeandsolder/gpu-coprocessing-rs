@@ -1,0 +1,7 @@
+{
+  "sample_sha256": "9a1153ecac3980a42cd01500743e5eb7a8208b03440e86329620f3ae5cd4cfd8",
+  "binary_hashes": {
+    "baseline": "7ce3fca081e18061ccf6c9dd8d2a904c093fd976f8175f346502837f46c68cda",
+    "candidate": "94cb85df5a3c2d9afa78798e2f92f8e8ef136a5fe825155e5f79241403784d1f"
+  }
+}

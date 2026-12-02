@@ -782,6 +782,10 @@ impl<B: Backend> Device<B> {
                 asynchronous: false,
                 action: Box::new(move |state, _, _| {
                     let result = if state.failed {
+                        // Drop captured leases before publishing completion.
+                        // A caller may immediately release its own leases and
+                        // enqueue a global shutdown barrier after observing it.
+                        drop(work);
                         Err(Error::Closed)
                     } else {
                         work(state)
@@ -809,6 +813,11 @@ impl<B: Backend> Device<B> {
                 asynchronous: true,
                 action: Box::new(move |state, slot, ids| {
                     if state.failed {
+                        // The rejected callbacks can own buffer leases or an
+                        // exclusive input mapping. Return them before waking
+                        // a caller that can immediately shut down the device.
+                        drop(work);
+                        drop(after);
                         drop(admission);
                         sender.send(Err(Error::Closed));
                         return;
