@@ -1,6 +1,7 @@
 //! Shared GPU resource ownership. Native operations execute on a device-owned
 //! lane; codecs and other domain algorithms remain in their callers.
 mod completion;
+pub mod dispatch;
 mod host;
 mod mapping;
 mod runtime;

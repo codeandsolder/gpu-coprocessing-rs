@@ -1,0 +1,704 @@
+//! Bounded, deadline-aware dispatch of independent compression frames.
+//!
+//! This layer has no storage format, GPU SDK, or CPU codec dependency.
+//! Callers supply persistent worker-local encoders and measured profiles.
+//! Each accepted frame owns an independent completion, so one native batch
+//! can contain frames from unrelated blobs without changing their order.
+mod policy;
+pub use policy::{Profile, Sample};
+
+use crate::{
+    Completion, Error, Result,
+    completion::{Sender, pair},
+};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// The executor owns the input until completion or a rejected admission.
+pub struct Request {
+    /// A nonempty independent plaintext frame.
+    pub bytes: Box<[u8]>,
+    /// Optional absolute latency target. Admission is best effort, not a
+    /// real-time guarantee. Requests with deadlines precede unbounded work.
+    pub deadline: Option<Instant>,
+}
+
+/// Raw bypass preserves original bytes when compression does not shrink them.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EncodedFrame {
+    /// Standard compressed frame from the selected encoder.
+    Compressed(Vec<u8>),
+    /// Original plaintext, moved without another allocation.
+    Raw(Box<[u8]>),
+}
+
+/// A rejected atomic admission returns every original request unchanged.
+pub struct Rejected {
+    /// Why the admission was rejected.
+    pub error: Error,
+    /// Original requests, still owned by the caller.
+    pub requests: Vec<Request>,
+}
+
+/// Limits account for queued, assigned and executing input frames together.
+/// Worker-local scratch and bounded temporary encoded outputs are separately
+/// owned by the encoder (e.g. GPU arena memory limits).
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Maximum total resident input bytes.
+    pub bytes: usize,
+    /// Maximum total resident requests.
+    pub frames: usize,
+    /// Maximum individual frame length.
+    pub frame_bytes: usize,
+    /// EWMA denominator for exact calibrated geometry observations (>= 1).
+    pub history_weight: u32,
+}
+
+/// Worker locality determines which dispatch model is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// One independent frame per CPU worker.
+    Cpu,
+    /// A reusable GPU arena, accepting multiple independent frames.
+    Gpu,
+}
+
+/// Worker-local encoder.
+///
+/// Outputs correspond exactly to input order. This
+/// trait does not require `Send`: the factory initializes it on its own lane.
+/// All outputs must be nonempty valid compressed representations. The
+/// implementation must bound its transient output and scratch allocations.
+pub trait Encoder {
+    /// Encode a batch, or fail the entire batch without publishing results.
+    /// # Errors
+    /// Returns codec, native execution or resource failures.
+    fn encode(&mut self, frames: &[&[u8]]) -> Result<Vec<Vec<u8>>>;
+}
+
+/// Factory executed once on the persistent worker, not per request.
+pub type Factory = Box<dyn FnOnce() -> Result<Box<dyn Encoder>> + Send>;
+
+/// One CPU worker or independent GPU arena, with measured service estimates.
+pub struct Worker {
+    /// Worker type.
+    pub kind: Kind,
+    /// Calibration for the worker's supported geometries.
+    pub profile: Profile,
+    /// Initializes a persistent encoder on its own thread.
+    pub factory: Factory,
+}
+
+/// Monotonic accounting and current admitted input residency.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statistics {
+    /// Current admitted input bytes, including in-flight work.
+    pub bytes: usize,
+    /// Current admitted input count.
+    pub frames: usize,
+    /// Maximum simultaneous admitted input bytes.
+    pub peak_bytes: usize,
+    /// Number of successfully encoded or bypassed CPU frames.
+    pub cpu_frames: u64,
+    /// Number of successfully encoded or bypassed GPU frames.
+    pub gpu_frames: u64,
+    /// Number of successful GPU batches.
+    pub gpu_batches: u64,
+    /// Largest successful GPU batch.
+    pub peak_batch: usize,
+    /// GPU workers disabled after initialization or execution failure.
+    pub gpu_failures: u64,
+    /// Requests completed with errors (not retried GPU failures).
+    pub failed_frames: u64,
+    /// Frames completed after their requested deadline.
+    pub late_frames: u64,
+    /// Total submission-to-final-worker-start duration for completed frames.
+    pub queue_dwell: Duration,
+    /// Maximum final dispatch dwell observed.
+    pub peak_dwell: Duration,
+}
+
+struct Job {
+    request: Request,
+    submitted: Instant,
+    sender: Sender<EncodedFrame>,
+}
+
+struct Delivery {
+    bytes: usize,
+    submitted: Instant,
+    deadline: Option<Instant>,
+    sender: Sender<EncodedFrame>,
+    result: Result<EncodedFrame>,
+}
+
+struct Assignment {
+    jobs: Vec<Job>,
+    ready: Instant,
+}
+
+enum Phase {
+    Idle,
+    Assigned(Assignment),
+    Running(Instant),
+    Offline,
+}
+
+struct Lane {
+    kind: Kind,
+    profile: Profile,
+    phase: Phase,
+}
+
+struct State {
+    limits: Limits,
+    lanes: Vec<Lane>,
+    pending: VecDeque<Job>,
+    stats: Statistics,
+    closing: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn insert(&mut self, job: Job) {
+        let index = self.pending.partition_point(|old| {
+            deadline_key(old.request.deadline) <= deadline_key(job.request.deadline)
+        });
+        self.pending.insert(index, job);
+    }
+
+    fn cpu_available(&self, now: Instant) -> Vec<(Instant, &Profile)> {
+        self.lanes
+            .iter()
+            .filter_map(|lane| {
+                if lane.kind != Kind::Cpu {
+                    return None;
+                }
+                let at = match &lane.phase {
+                    Phase::Idle => now,
+                    Phase::Assigned(a) => a.ready.max(now),
+                    Phase::Running(at) => (*at).max(now),
+                    Phase::Offline => return None,
+                };
+                Some((at, &lane.profile))
+            })
+            .collect()
+    }
+
+    fn gpu_choice(&self, lane: &Lane, now: Instant) -> Vec<usize> {
+        let mut cpu = self.cpu_available(now);
+        let mut candidate = Vec::new();
+        let mut best = Vec::new();
+        let mut max_bytes = 0;
+        let mut latest: Option<Instant> = None;
+        let mut deadline = None;
+        let capacity = lane.profile.capacity();
+        for (index, job) in self.pending.iter().enumerate() {
+            if candidate.len() == capacity {
+                break;
+            }
+            let size = job.request.bytes.len();
+            // Include earlier CPU-only/urgent jobs in the projected queue.
+            let cpu_end = policy::cpu_finish(&mut cpu, std::iter::once(size));
+            let bytes = max_bytes.max(size);
+            let Some(service) = lane.profile.estimate(candidate.len() + 1, bytes) else {
+                continue;
+            };
+            let Some(end) = policy::add(now, service) else {
+                continue;
+            };
+            let due = earlier(deadline, job.request.deadline);
+            if due.is_some_and(|due| end > due) {
+                continue;
+            }
+            candidate.push(index);
+            max_bytes = bytes;
+            deadline = due;
+            latest = match (latest, cpu_end) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, b) => b,
+                (a, None) => a,
+            };
+            if latest.is_none_or(|cpu_end| end < cpu_end) {
+                best.clone_from(&candidate);
+            }
+        }
+        best
+    }
+
+    fn assign(&mut self, lane: usize, indices: &[usize], now: Instant) {
+        let mut jobs = Vec::with_capacity(indices.len());
+        for &index in indices.iter().rev() {
+            if let Some(job) = self.pending.remove(index) {
+                jobs.push(job);
+            }
+        }
+        jobs.reverse();
+        let size = max_frame(&jobs);
+        let service = self.lanes[lane]
+            .profile
+            .estimate(jobs.len(), size)
+            .unwrap_or_default();
+        let ready = policy::add(now, service).unwrap_or(now);
+        self.lanes[lane].phase = Phase::Assigned(Assignment { jobs, ready });
+    }
+
+    fn dispatch(&mut self, now: Instant) {
+        while let Some(head) = self.pending.front() {
+            let size = head.request.bytes.len();
+            // Start the quickest idle CPU for the head if it is faster than
+            // even a single GPU frame. This preserves prompt individual
+            // completions and keeps idle CPU cores useful during GPU batches.
+            let cpu = self
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.kind == Kind::Cpu && matches!(l.phase, Phase::Idle))
+                .filter_map(|(i, l)| Some((i, l.profile.estimate(1, size)?)))
+                .min_by_key(|(_, time)| *time);
+            let gpu_single = self
+                .lanes
+                .iter()
+                .filter(|l| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
+                .filter_map(|l| l.profile.estimate(1, size))
+                .min();
+            if let Some((lane, time)) = cpu
+                && gpu_single.is_none_or(|gpu| time <= gpu)
+            {
+                self.assign(lane, &[0], now);
+                continue;
+            }
+            // Once CPU workers are occupied, compare the predicted CPU queue
+            // with useful batches. An urgent or unsupported frame does not
+            // block other blobs from using an otherwise idle GPU.
+            let gpu = self
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.kind == Kind::Gpu && matches!(l.phase, Phase::Idle))
+                .map(|(i, l)| (i, self.gpu_choice(l, now)))
+                .filter(|(_, jobs)| !jobs.is_empty())
+                .max_by_key(|(_, jobs)| jobs.len());
+            if let Some((lane, jobs)) = gpu {
+                // If a CPU is still idle, do not delay the head behind a
+                // longer GPU batch merely because its throughput is higher.
+                let size = jobs
+                    .iter()
+                    .filter_map(|&i| self.pending.get(i))
+                    .map(|j| j.request.bytes.len())
+                    .max()
+                    .unwrap_or_default();
+                if let Some((cpu_lane, time)) = cpu
+                    && (jobs[0] != 0
+                        || self.lanes[lane]
+                            .profile
+                            .estimate(jobs.len(), size)
+                            .is_none_or(|gpu| gpu >= time))
+                {
+                    self.assign(cpu_lane, &[0], now);
+                } else {
+                    self.assign(lane, &jobs, now);
+                }
+            } else if let Some((lane, _)) = cpu {
+                self.assign(lane, &[0], now);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove_accounting(
+        &mut self,
+        jobs: &[Delivery],
+        started: Instant,
+        finished: Instant,
+        kind: Kind,
+    ) {
+        for job in jobs {
+            self.stats.bytes -= job.bytes;
+            self.stats.frames -= 1;
+            let dwell = started.saturating_duration_since(job.submitted);
+            self.stats.queue_dwell = self.stats.queue_dwell.saturating_add(dwell);
+            self.stats.peak_dwell = self.stats.peak_dwell.max(dwell);
+            if job.deadline.is_some_and(|d| finished > d) {
+                self.stats.late_frames = self.stats.late_frames.saturating_add(1);
+            }
+            let count = if job.result.is_err() {
+                &mut self.stats.failed_frames
+            } else if kind == Kind::Cpu {
+                &mut self.stats.cpu_frames
+            } else {
+                &mut self.stats.gpu_frames
+            };
+            *count = count.saturating_add(1);
+        }
+        if kind == Kind::Gpu && jobs.iter().all(|job| job.result.is_ok()) {
+            self.stats.gpu_batches = self.stats.gpu_batches.saturating_add(1);
+            self.stats.peak_batch = self.stats.peak_batch.max(jobs.len());
+        }
+    }
+
+    fn has_cpu(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|l| l.kind == Kind::Cpu && !matches!(l.phase, Phase::Offline))
+    }
+}
+
+const fn deadline_key(deadline: Option<Instant>) -> (bool, Option<Instant>) {
+    (deadline.is_none(), deadline)
+}
+fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+fn max_frame(jobs: &[Job]) -> usize {
+    jobs.iter()
+        .map(|j| j.request.bytes.len())
+        .max()
+        .unwrap_or_default()
+}
+
+/// Process-shared frame dispatcher with persistent bounded workers.
+///
+/// Dropping a completion detaches observation; admitted ownership remains
+/// charged until the work retires. Dropping the executor drains all work.
+pub struct Executor {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Executor {
+    /// Start worker-local encoders. Failed optional GPU initialization
+    /// leaves CPU workers available; at least one CPU worker must initialize.
+    /// # Errors
+    /// Returns invalid limits/profile, thread creation or CPU init failures.
+    pub fn new(limits: Limits, workers: Vec<Worker>) -> Result<Self> {
+        if limits.bytes == 0
+            || limits.frames == 0
+            || limits.frame_bytes == 0
+            || limits.history_weight == 0
+            || limits.frame_bytes > limits.bytes
+            || !workers.iter().any(|w| w.kind == Kind::Cpu)
+            || workers
+                .iter()
+                .any(|w| w.kind == Kind::Cpu && w.profile.estimate(1, limits.frame_bytes).is_none())
+        {
+            return Err(Error::Range);
+        }
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                limits,
+                lanes: workers
+                    .iter()
+                    .map(|w| Lane {
+                        kind: w.kind,
+                        profile: w.profile.clone(),
+                        phase: Phase::Offline,
+                    })
+                    .collect(),
+                pending: VecDeque::new(),
+                stats: Statistics::default(),
+                closing: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let mut this = Self {
+            shared,
+            workers: Vec::with_capacity(workers.len()),
+        };
+        let (ready, receive) = mpsc::channel();
+        for (index, worker) in workers.into_iter().enumerate() {
+            let shared = Arc::clone(&this.shared);
+            let ready = ready.clone();
+            this.workers.push(
+                thread::Builder::new()
+                    .name(format!("frame-encoder-{index}"))
+                    .spawn(move || {
+                        run_worker(&shared, index, worker.factory, ready);
+                    })
+                    .map_err(|error| Error::Driver(error.to_string()))?,
+            );
+        }
+        drop(ready);
+        for _ in 0..this.workers.len() {
+            receive.recv().map_err(|_| Error::Closed)?;
+        }
+        if !this.shared.lock().has_cpu() {
+            return Err(Error::Unsupported);
+        }
+        Ok(this)
+    }
+
+    /// Atomically submit independent frames from one or multiple blobs.
+    /// Completions are returned in request order, regardless of execution order.
+    /// Rejected admission transfers no bytes or queue ownership.
+    /// # Errors
+    /// Returns rejected requests on invalid input, exhausted bounds, or closure.
+    pub fn try_submit(
+        &self,
+        requests: Vec<Request>,
+    ) -> std::result::Result<Vec<Completion<EncodedFrame>>, Rejected> {
+        let mut state = self.shared.lock();
+        let count = requests.len();
+        let bytes = requests.iter().try_fold(0_usize, |n, r| {
+            (!r.bytes.is_empty() && r.bytes.len() <= state.limits.frame_bytes)
+                .then(|| n.checked_add(r.bytes.len()))
+                .flatten()
+        });
+        let Some(bytes) = bytes.filter(|_| count != 0) else {
+            return Err(Rejected {
+                error: Error::Range,
+                requests,
+            });
+        };
+        let error = if state.closing {
+            Some(Error::Closed)
+        } else if count > state.limits.frames || bytes > state.limits.bytes {
+            Some(Error::Budget)
+        } else if count > state.limits.frames - state.stats.frames
+            || bytes > state.limits.bytes - state.stats.bytes
+        {
+            Some(Error::Busy)
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(Rejected { error, requests });
+        }
+        let now = Instant::now();
+        state.stats.frames += count;
+        state.stats.bytes += bytes;
+        state.stats.peak_bytes = state.stats.peak_bytes.max(state.stats.bytes);
+        let completions = requests
+            .into_iter()
+            .map(|request| {
+                let (sender, completion) = pair();
+                state.insert(Job {
+                    request,
+                    submitted: now,
+                    sender,
+                });
+                completion
+            })
+            .collect();
+        state.dispatch(now);
+        drop(state);
+        self.shared.changed.notify_all();
+        Ok(completions)
+    }
+
+    /// Read current residency and cumulative completion counters.
+    #[must_use = "Use the returned statistics"]
+    pub fn statistics(&self) -> Statistics {
+        self.shared.lock().stats
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        self.shared.lock().closing = true;
+        self.shared.changed.notify_all();
+        // A completion waker can synchronously drop the last executor owner
+        // on a worker itself. In that case let all workers drain detached.
+        if self
+            .workers
+            .iter()
+            .any(|w| w.thread().id() == thread::current().id())
+        {
+            return;
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn claim(shared: &Shared, index: usize) -> Option<(Vec<Job>, Instant, Kind)> {
+    let mut state = shared.lock();
+    loop {
+        let now = Instant::now();
+        if matches!(state.lanes[index].phase, Phase::Assigned(_)) {
+            let Phase::Assigned(a) =
+                std::mem::replace(&mut state.lanes[index].phase, Phase::Running(now))
+            else {
+                return None;
+            };
+            let lane = &mut state.lanes[index];
+            let duration = lane
+                .profile
+                .estimate(a.jobs.len(), max_frame(&a.jobs))
+                .unwrap_or_default();
+            lane.phase = Phase::Running(policy::add(now, duration).unwrap_or(now));
+            return Some((a.jobs, now, lane.kind));
+        }
+        if matches!(state.lanes[index].phase, Phase::Offline)
+            || (state.closing && state.stats.frames == 0)
+        {
+            return None;
+        }
+        state = shared
+            .changed
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+fn run_worker(shared: &Shared, index: usize, factory: Factory, ready: mpsc::Sender<()>) {
+    let init = std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory))
+        .unwrap_or(Err(Error::Closed));
+    let Ok(mut encoder) = init else {
+        let mut state = shared.lock();
+        if state.lanes[index].kind == Kind::Gpu {
+            state.stats.gpu_failures = state.stats.gpu_failures.saturating_add(1);
+        }
+        drop(state);
+        let _ = ready.send(());
+        return;
+    };
+    shared.lock().lanes[index].phase = Phase::Idle;
+    let _ = ready.send(());
+    drop(ready);
+    while let Some((jobs, started, kind)) = claim(shared, index) {
+        let inputs = jobs
+            .iter()
+            .map(|j| j.request.bytes.as_ref())
+            .collect::<Vec<_>>();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.encode(&inputs)));
+        let panicked = result.is_err();
+        let result = result.unwrap_or(Err(Error::Closed)).and_then(|output| {
+            if output.len() != jobs.len() || output.iter().any(Vec::is_empty) {
+                Err(Error::Range)
+            } else {
+                Ok(output)
+            }
+        });
+        if finish(shared, index, kind, jobs, started, result, panicked) {
+            break;
+        }
+    }
+}
+
+fn finish(
+    shared: &Shared,
+    index: usize,
+    kind: Kind,
+    jobs: Vec<Job>,
+    started: Instant,
+    result: Result<Vec<Vec<u8>>>,
+    panicked: bool,
+) -> bool {
+    let now = Instant::now();
+    let disable = panicked || (kind == Kind::Gpu && result.is_err());
+    let mut state = shared.lock();
+    state.lanes[index].phase = if disable { Phase::Offline } else { Phase::Idle };
+    if kind == Kind::Gpu && result.is_err() && state.has_cpu() {
+        state.stats.gpu_failures = state.stats.gpu_failures.saturating_add(1);
+        for job in jobs {
+            state.insert(job);
+        }
+        state.dispatch(now);
+        drop(state);
+        shared.changed.notify_all();
+        return true;
+    }
+    if kind == Kind::Gpu && result.is_err() {
+        state.stats.gpu_failures = state.stats.gpu_failures.saturating_add(1);
+    }
+    if result.is_ok() {
+        let weight = state.limits.history_weight;
+        state.lanes[index].profile.observe(
+            jobs.len(),
+            max_frame(&jobs),
+            now.saturating_duration_since(started),
+            weight,
+        );
+    }
+    // Convert/destroy all plaintext before returning its admission credit.
+    // Raw bypass moves it into the output rather than retaining a second copy.
+    let deliveries = retire(jobs, result);
+    state.remove_accounting(&deliveries, started, now, kind);
+    let abandoned = if state.has_cpu() {
+        state.dispatch(now);
+        Vec::new()
+    } else {
+        state.closing = true;
+        let pending = state.pending.drain(..).collect::<Vec<_>>();
+        let pending = retire(pending, Err(Error::Closed));
+        state.remove_accounting(&pending, now, now, Kind::Cpu);
+        pending
+    };
+    drop(state);
+    shared.changed.notify_all();
+    publish(deliveries);
+    publish(abandoned);
+    disable
+}
+
+fn retire(jobs: Vec<Job>, result: Result<Vec<Vec<u8>>>) -> Vec<Delivery> {
+    let mut encoded = match result {
+        Ok(output) => Ok(output.into_iter()),
+        Err(error) => Err(error),
+    };
+    jobs.into_iter()
+        .map(|job| {
+            let Job {
+                request,
+                submitted,
+                sender,
+            } = job;
+            let Request { bytes, deadline } = request;
+            let len = bytes.len();
+            let result = match &mut encoded {
+                Ok(output) => match output.next() {
+                    Some(compressed) if compressed.len() < len => {
+                        drop(bytes);
+                        Ok(EncodedFrame::Compressed(compressed))
+                    }
+                    Some(_) => Ok(EncodedFrame::Raw(bytes)),
+                    None => {
+                        drop(bytes);
+                        Err(Error::Range)
+                    }
+                },
+                Err(error) => {
+                    drop(bytes);
+                    Err(error.clone())
+                }
+            };
+            Delivery {
+                bytes: len,
+                submitted,
+                deadline,
+                sender,
+                result,
+            }
+        })
+        .collect()
+}
+
+fn publish(deliveries: Vec<Delivery>) {
+    for delivery in deliveries {
+        delivery.sender.send(delivery.result);
+    }
+}
