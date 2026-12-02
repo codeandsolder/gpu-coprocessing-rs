@@ -91,7 +91,8 @@ cargo build --locked --release --features hardware --example native-smoke -Z uns
 ## Current backend coverage
 
 - CUDA: dynamically load Linux CUDA driver ABI; one primary context, private
-  nonblocking streams and event-checked host completion notifications. Discrete allocations use pinned
+  nonblocking streams and event-checked completion (host callbacks,
+  blocking events or bounded sleeping event queries). Discrete allocations use pinned
   mirrors and exact asynchronous DMA, using the versioned CUDA batch-copy
   API when available with unified addressing; integrated devices with host
   mapping use shared memory. Caller-owned registration is queried as a

@@ -47,18 +47,27 @@ barriers. Up to Limits.streams asynchronous slots share the same memory
 budget. The owner submits transfers and native work; fixed per-slot waiters
 only sleep on a reserved fence/event, then send completion to the owner.
 If a single status query establishes completion already, retirement is
-inline. Normal completion is notification-driven, with no busy polling,
-thread-per-frame, or per-operation GPU context.
+inline. Completion uses a backend-selected wait strategy, not a
+thread-per-frame or per-operation GPU context. CUDA supports notification,
+driver event waits, or bounded sleeping event queries; Vulkan uses fences.
 Admission covers queued plus running operations, including pending fences.
 Release commands bypass admission but not dependencies.
 
 CUDA: one retained primary context with nonblocking streams and reusable
-event-checked host notifications. CUDA transfer descriptors retain exact
-host/device byte ranges and coalesce adjacent ranges within one allocation.
-CUDA waiters make the retained context current while waiting on a condition
-variable. A low-frequency error probe handles device loss, which can suppress
-host callbacks. Callback cells are retained per slot through drain; uncertain
-quiescence quarantines them with the native owner.
+events. CUDA transfer descriptors retain exact host/device byte ranges and
+coalesce adjacent ranges within one allocation. Waiters make the retained
+context current. `Cuda::open_with_completion` selects a driver host callback,
+blocking event synchronization, or event queries with configurable bounded
+exponential sleep backoff. An immediate successful event query retires work
+inline in all modes. Event/query modes enqueue no host callback; the recorded
+event remains the completion and error authority. Callback mode probes for
+device loss that could suppress callbacks and retains its signal cell through
+drain; uncertain quiescence quarantines the native owner. Blocking events
+can spin inside the WSL driver despite the blocking event flag. The measured
+WSL latency/CPU compromise is a 10–200 µs query backoff, whereas native Linux
+blocking events work well for bulk jobs. Callback remains the default until
+the consumer chooses a measured device/workload-specific policy. See
+[completion policy experiment](experiments/20261202-cuda-completion/README.md).
 
 Vulkan: Vulkan 1.2 timeline semaphore feature required. Multiple distinct
 queues from one compute family (up to hardware count; slots can share a
