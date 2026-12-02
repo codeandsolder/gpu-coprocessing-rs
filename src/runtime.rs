@@ -1,8 +1,13 @@
-use crate::{Completion, Error, HostMemory, Result, completion::pair};
+use crate::{
+    Completion, Error, HostAccess, HostBatch, HostMemory, Region, Result,
+    completion::pair,
+    mapping::{Mapping, Pointer},
+};
 use std::{
     collections::HashMap,
+    ptr::NonNull,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -28,16 +33,16 @@ pub struct Memory {
 }
 
 impl Memory {
-    fn fits(self, limit: Self) -> bool {
+    const fn fits(self, limit: Self) -> bool {
         self.host <= limit.host && self.device <= limit.device
     }
-    fn add(self, other: Self) -> Self {
+    const fn add(self, other: Self) -> Self {
         Self {
             host: self.host + other.host,
             device: self.device + other.device,
         }
     }
-    fn sub(self, other: Self) -> Self {
+    const fn sub(self, other: Self) -> Self {
         Self {
             host: self.host - other.host,
             device: self.device - other.device,
@@ -78,6 +83,25 @@ pub struct Capabilities {
     pub import_alignment: Option<usize>,
 }
 
+/// Direction of a batch of memory transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    /// Host writes become visible to the device.
+    Upload,
+    /// Device writes become visible to the host.
+    Download,
+}
+
+/// One exact byte interval in a backend allocation.
+pub struct Transfer<'a, A> {
+    /// Native allocation leased by the runtime.
+    pub allocation: &'a A,
+    /// Logical byte offset.
+    pub offset: usize,
+    /// Nonzero length, within the allocation.
+    pub len: usize,
+}
+
 /// Native device implementation. Created, used and destroyed exclusively on
 /// its owning execution thread; no Send requirement on native state.
 ///
@@ -85,8 +109,9 @@ pub struct Capabilities {
 /// Implementations must keep all allocations initialized, respect requested
 /// budgets, retain resources until completion, and ensure that dropping a
 /// failed backend/its allocations cannot race outstanding device access.
-/// Host slices must be valid, initialized and exclusively accessible to the
-/// host for their borrow duration. A successful finish establishes device
+/// Host pointers must refer to stable initialized memory accessible from
+/// any host thread until the allocation is released. Access is exclusive
+/// while a host mapping exists; the backend may not relocate mapped storage. A successful finish establishes device
 /// completion and visibility. Allocations must own their native resources.
 pub unsafe trait Backend: 'static {
     /// Backend-owned allocation.
@@ -131,45 +156,32 @@ pub unsafe trait Backend: 'static {
     /// Caller owns the native lane and ensures all prior device accesses
     /// to the allocation have completed, except for ordered queue operations.
     unsafe fn clear(&mut self, allocation: &Self::Allocation) -> Result<()>;
-    /// Exclusive host staging/mapping access, before upload.
+    /// Return a stable host mapping pointer.
     ///
     /// # Errors
     /// Returns Unsupported for device-only allocations.
     ///
     /// # Safety
-    /// Caller owns the native lane and ensures all prior device accesses
-    /// to the allocation have completed, except for ordered queue operations.
-    unsafe fn host_write<'a>(
+    /// The caller must exclude all native accesses while host memory is
+    /// borrowed, keep the allocation alive, and synchronize before reads.
+    unsafe fn host_pointer(&mut self, allocation: &Self::Allocation) -> Result<NonNull<u8>>;
+
+    /// Submit exact, nonoverlapping transfers in one ordered batch.
+    /// Shared-memory backends need not copy any bytes.
+    ///
+    /// # Errors
+    /// Returns driver errors or Unsupported for non-host-accessible memory.
+    ///
+    /// # Safety
+    /// All ranges must be nonempty and in bounds, nonoverlapping on each
+    /// allocation, with no concurrent host accesses. All allocations must
+    /// remain live until finish establishes completion.
+    unsafe fn transfer(
         &mut self,
-        allocation: &'a mut Self::Allocation,
-    ) -> Result<&'a mut [u8]>;
-    /// Make host writes visible to device work.
-    ///
-    /// # Errors
-    /// Returns driver errors.
-    ///
-    /// # Safety
-    /// Caller owns the native lane and ensures all prior device accesses
-    /// to the allocation have completed, except for ordered queue operations.
-    unsafe fn upload(&mut self, allocation: &Self::Allocation) -> Result<()>;
-    /// Make device writes visible to subsequent host reads.
-    ///
-    /// # Errors
-    /// Returns driver errors.
-    ///
-    /// # Safety
-    /// Caller owns the native lane and ensures all prior device accesses
-    /// to the allocation have completed, except for ordered queue operations.
-    unsafe fn download(&mut self, allocation: &Self::Allocation) -> Result<()>;
-    /// Read the host mapping after download and successful finish.
-    ///
-    /// # Errors
-    /// Returns Unsupported for device-only allocations.
-    ///
-    /// # Safety
-    /// Caller owns the native lane and ensures all prior device accesses
-    /// to the allocation have completed, except for ordered queue operations.
-    unsafe fn host_read<'a>(&mut self, allocation: &'a Self::Allocation) -> Result<&'a [u8]>;
+        regions: &[Transfer<'_, Self::Allocation>],
+        direction: TransferDirection,
+    ) -> Result<()>;
+
     /// Establish completion before returning ownership to the caller.
     ///
     /// # Errors
@@ -187,6 +199,7 @@ struct Entry<A> {
     placement: Placement,
     cost: Memory,
     reusable: bool,
+    mapped: bool,
 }
 
 struct State<B: Backend> {
@@ -198,6 +211,7 @@ struct State<B: Backend> {
     limit: Memory,
     next: u64,
     failed: bool,
+    stopping: bool,
 }
 
 impl<B: Backend> State<B> {
@@ -208,6 +222,36 @@ impl<B: Backend> State<B> {
             return Err(error);
         }
         result
+    }
+
+    fn available_entry(&self, id: u64) -> Result<&Entry<B::Allocation>> {
+        let entry = self.active.get(&id).ok_or(Error::Closed)?;
+        if entry.mapped {
+            return Err(Error::Busy);
+        }
+        Ok(entry)
+    }
+
+    fn transfer_regions(
+        &mut self,
+        regions: &[Region<B>],
+        direction: TransferDirection,
+    ) -> Result<()> {
+        let native = regions
+            .iter()
+            .map(|region| {
+                let entry = self.active.get(&region.buffer.0.id).ok_or(Error::Closed)?;
+                Ok(Transfer {
+                    allocation: &entry.allocation,
+                    offset: region.offset,
+                    len: region.len,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // SAFETY: the caller checked every range and excluded host access;
+        // queued regions own the allocations until completion.
+        let result = unsafe { self.backend.transfer(&native, direction) };
+        self.finish(result)
     }
 
     fn acquire(&mut self, bytes: usize, placement: Placement) -> Result<u64> {
@@ -248,6 +292,7 @@ impl<B: Backend> State<B> {
                             placement,
                             cost,
                             reusable: true,
+                            mapped: false,
                         };
                     }
                     Err(Error::Budget) if !self.idle.is_empty() => {
@@ -270,6 +315,27 @@ struct Inner<B: Backend> {
     tx: mpsc::Sender<Command<B>>,
     pending: Arc<AtomicUsize>,
     max_pending: usize,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    worker_id: thread::ThreadId,
+}
+
+impl<B: Backend> Drop for Inner<B> {
+    fn drop(&mut self) {
+        // Close the channel before joining. If a detached command drops the
+        // last reference on its own lane, the receiver will exit naturally.
+        let (replacement, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.tx, replacement));
+        let worker = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(worker) = worker
+            && thread::current().id() != self.worker_id
+        {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A device-owned asynchronous execution lane. Clones share the same context,
@@ -316,17 +382,17 @@ impl<B: Backend> Clone for Buffer<B> {
 
 impl<B: Backend> Buffer<B> {
     /// Logical allocation length.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub fn len(&self) -> usize {
         self.0.len
     }
     /// Allocations are never empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        false
+    #[must_use = "Use the returned value or explicitly discard it"]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     /// Requested host/device access pattern.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub fn placement(&self) -> Placement {
         self.0.placement
     }
@@ -353,7 +419,7 @@ impl<B: Backend> Device<B> {
         }
         let (tx, rx) = mpsc::channel::<Command<B>>();
         let (ready, completion) = pair();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("gpu-coprocessor".into())
             .spawn(move || {
                 match factory() {
@@ -366,10 +432,22 @@ impl<B: Backend> Device<B> {
                             limit: limits.memory,
                             next: 0,
                             failed: false,
+                            stopping: false,
                         };
                         ready.send(Ok(()));
                         for command in rx {
-                            command(&mut state);
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                command(&mut state);
+                            }))
+                            .is_err()
+                            {
+                                state.failed = true;
+                                // SAFETY: the owning lane still holds every allocation.
+                                let _ = unsafe { state.backend.finish() };
+                            }
+                            if state.stopping {
+                                break;
+                            }
                         }
                         // SAFETY: exclusive native lane, draining on shutdown.
                         let _ = unsafe { state.backend.finish() };
@@ -378,12 +456,55 @@ impl<B: Backend> Device<B> {
                 }
             })
             .map_err(|error| Error::Driver(error.to_string()))?;
-        completion.wait()?;
+        if let Err(error) = completion.wait() {
+            let _ = worker.join();
+            return Err(error);
+        }
+        let worker_id = worker.thread().id();
         Ok(Self(Arc::new(Inner {
             tx,
             pending: Arc::new(AtomicUsize::new(0)),
             max_pending: limits.pending,
+            worker: Mutex::new(Some(worker)),
+            worker_id,
         })))
+    }
+
+    /// Drain the lane and destroy the native device before returning.
+    /// Drop all buffers and mappings before shutdown. All cloned device
+    /// handles become closed. Use this at process or daemon shutdown, even
+    /// when the last device reference might otherwise be dropped on its lane.
+    ///
+    /// # Errors
+    /// Returns Busy for live leases or reentry from the owning lane.
+    /// Returns Closed if shutdown or native thread execution fails.
+    pub fn shutdown(&self) -> Result<()> {
+        if thread::current().id() == self.0.worker_id {
+            return Err(Error::Busy);
+        }
+        let (sender, completion) = pair();
+        self.0
+            .tx
+            .send(Box::new(move |state| {
+                if state.active.is_empty() {
+                    state.stopping = true;
+                    sender.send(Ok(()));
+                } else {
+                    sender.send(Err(Error::Busy));
+                }
+            }))
+            .map_err(|_| Error::Closed)?;
+        completion.wait()?;
+        let handle = self
+            .0
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            handle.join().map_err(|_| Error::Closed)?;
+        }
+        Ok(())
     }
 
     fn enqueue<T: Send + 'static>(
@@ -392,7 +513,7 @@ impl<B: Backend> Device<B> {
     ) -> Result<Completion<T>> {
         self.0
             .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.0.max_pending).then(|| n + 1)
             })
             .map_err(|_| Error::Busy)?;
@@ -468,6 +589,7 @@ impl<B: Backend> Device<B> {
                     placement: Placement::HostDevice,
                     cost,
                     reusable: false,
+                    mapped: false,
                 },
             );
             Ok(Buffer(Arc::new(Lease {
@@ -504,15 +626,23 @@ impl<B: Backend> Device<B> {
         buffer: &Buffer<B>,
         fill: impl FnOnce(&mut [u8]) -> Result<()> + Send + 'static,
     ) -> Result<Completion<()>> {
+        let region = Region::whole(buffer);
         self.check(buffer)?;
-        let lease = buffer.clone();
         self.enqueue(move |state| {
-            let entry = state.active.get_mut(&lease.0.id).ok_or(Error::Closed)?;
-            // SAFETY: the lane holds exclusive access and all previous work completed.
-            fill(unsafe { state.backend.host_write(&mut entry.allocation) }?)?;
-            // SAFETY: host borrow ended; allocation remains leased through completion.
-            let result = unsafe { state.backend.upload(&entry.allocation) };
-            state.finish(result)
+            let entry = state.active.get(&region.buffer.0.id).ok_or(Error::Closed)?;
+            if entry.mapped {
+                return Err(Error::Busy);
+            }
+            // SAFETY: exclusive lane access, no outstanding host or device borrow.
+            let pointer = unsafe { state.backend.host_pointer(&entry.allocation) }?;
+            // SAFETY: stable initialized storage, exclusively borrowed here.
+            let filled =
+                fill(unsafe { std::slice::from_raw_parts_mut(pointer.as_ptr(), region.len) });
+            let transferred = state.transfer_regions(&[region], TransferDirection::Upload);
+            if transferred.is_err() {
+                state.failed = true;
+            }
+            transferred.and(filled)
         })
     }
 
@@ -526,15 +656,94 @@ impl<B: Backend> Device<B> {
         consume: impl FnOnce(&[u8]) -> Result<T> + Send + 'static,
     ) -> Result<Completion<T>> {
         self.check(buffer)?;
-        let lease = buffer.clone();
+        let region = Region::whole(buffer);
         self.enqueue(move |state| {
-            let entry = state.active.get(&lease.0.id).ok_or(Error::Closed)?;
-            // SAFETY: allocation is live, exclusively accessed on this lane.
-            let result = unsafe { state.backend.download(&entry.allocation) };
-            state.finish(result)?;
-            let entry = state.active.get(&lease.0.id).ok_or(Error::Closed)?;
-            // SAFETY: finish succeeded; allocation remains live during the borrow.
-            consume(unsafe { state.backend.host_read(&entry.allocation) }?)
+            state.available_entry(region.buffer.0.id)?;
+            state.transfer_regions(std::slice::from_ref(&region), TransferDirection::Download)?;
+            let entry = state.active.get(&region.buffer.0.id).ok_or(Error::Closed)?;
+            // SAFETY: exclusive lane access after successful transfer completion.
+            let pointer = unsafe { state.backend.host_pointer(&entry.allocation) }?;
+            // SAFETY: stable initialized storage with no concurrent native access.
+            consume(unsafe { std::slice::from_raw_parts(pointer.as_ptr(), region.len) })
+        })
+    }
+
+    /// Acquire exclusive host access to disjoint regions, in request order.
+    /// Mapping locks the entire involved allocation against native access;
+    /// unrelated buffers remain available. Download and upload are batched.
+    ///
+    /// # Errors
+    /// Returns admission, foreign-buffer, overlap or backend errors. Busy
+    /// also means one of the requested allocations is already mapped.
+    pub fn map(
+        &self,
+        regions: &[Region<B>],
+        access: HostAccess,
+    ) -> Result<Completion<HostBatch<B>>> {
+        if regions.is_empty() {
+            return Err(Error::Range);
+        }
+        let mut intervals = Vec::with_capacity(regions.len());
+        for region in regions {
+            self.check(&region.buffer)?;
+            if region.buffer.placement() != Placement::HostDevice {
+                return Err(Error::Unsupported);
+            }
+            intervals.push((
+                region.buffer.0.id,
+                region.offset,
+                region.offset + region.len,
+            ));
+        }
+        intervals.sort_unstable();
+        if intervals
+            .windows(2)
+            .any(|pair| matches!(pair, [(left_id, _, left_end), (right_id, right_start, _)] if left_id == right_id && left_end > right_start))
+        {
+            return Err(Error::Range);
+        }
+        let regions = regions.to_vec();
+        self.enqueue(move |state| {
+            let mut bases = HashMap::new();
+            for region in &regions {
+                let id = region.buffer.0.id;
+                if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(id) {
+                    let entry = state.active.get(&id).ok_or(Error::Closed)?;
+                    if entry.mapped {
+                        return Err(Error::Busy);
+                    }
+                    // SAFETY: the lane has exclusive access and no pending work.
+                    let pointer = unsafe { state.backend.host_pointer(&entry.allocation) }?;
+                    slot.insert(pointer);
+                }
+            }
+            if access.downloads() {
+                state.transfer_regions(&regions, TransferDirection::Download)?;
+            }
+            let pointers = regions
+                .iter()
+                .map(|region| {
+                    let base = bases.get(&region.buffer.0.id).ok_or(Error::Closed)?;
+                    // SAFETY: the range was checked on construction and the base
+                    // points to the entire stable initialized allocation.
+                    let address =
+                        unsafe { NonNull::new_unchecked(base.as_ptr().add(region.offset)) };
+                    Ok(Pointer {
+                        address,
+                        len: region.len,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for id in bases.keys() {
+                if let Some(entry) = state.active.get_mut(id) {
+                    entry.mapped = true;
+                }
+            }
+            Ok(HostBatch(Some(Mapping {
+                regions,
+                pointers,
+                access,
+            })))
         })
     }
 
@@ -565,8 +774,14 @@ impl<B: Backend> Device<B> {
                     state
                         .active
                         .get(&lease.0.id)
-                        .map(|entry| &entry.allocation)
                         .ok_or(Error::Closed)
+                        .and_then(|entry| {
+                            if entry.mapped {
+                                Err(Error::Busy)
+                            } else {
+                                Ok(&entry.allocation)
+                            }
+                        })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let result = operation(&mut state.backend, &allocations);
@@ -595,4 +810,47 @@ impl<B: Backend> Device<B> {
             })
         })
     }
+}
+
+// Release commands bypass admission: a full queue must never prevent an
+// exclusive host mapping from relinquishing ownership. The number of such
+// commands is bounded by the number of live allocation leases.
+pub fn release_mapping<B: Backend>(mapping: Mapping<B>) -> Result<Completion<()>> {
+    let device = mapping
+        .regions
+        .first()
+        .ok_or(Error::Range)?
+        .buffer
+        .0
+        .device
+        .clone();
+    let (sender, completion) = pair();
+    let command = Box::new(move |state: &mut State<B>| {
+        let Mapping {
+            regions,
+            pointers,
+            access,
+        } = mapping;
+        drop(pointers);
+        let result = if state.failed {
+            Err(Error::Closed)
+        } else if access.uploads() {
+            state.transfer_regions(&regions, TransferDirection::Upload)
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            state.failed = true;
+        }
+        for region in &regions {
+            let id = region.buffer.0.id;
+            if let Some(entry) = state.active.get_mut(&id) {
+                entry.mapped = false;
+            }
+        }
+        drop(regions);
+        sender.send(result);
+    });
+    device.0.tx.send(command).map_err(|_| Error::Closed)?;
+    Ok(completion)
 }

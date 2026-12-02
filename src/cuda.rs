@@ -1,6 +1,9 @@
 //! Dynamically loaded CUDA driver backend. No CUDA SDK or driver is needed
 //! to compile the crate. All context and stream operations are lane-local.
-use crate::{Backend, Capabilities, Error, HostMemory, Memory, Placement, Result};
+use crate::{
+    Backend, Capabilities, Error, HostMemory, Memory, Placement, Result, Transfer,
+    TransferDirection,
+};
 use libloading::Library;
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
@@ -12,6 +15,31 @@ type DeviceFree = unsafe extern "C" fn(u64) -> Status;
 const EVENT_BLOCKING_NO_TIMING: u32 = 3;
 const STREAM_NON_BLOCKING: u32 = 1;
 const HOST_DEVICE_MAP: u32 = 2;
+const ATTR_INTEGRATED: i32 = 18;
+const ATTR_CAN_MAP_HOST_MEMORY: i32 = 19;
+const ATTR_UNIFIED_ADDRESSING: i32 = 41;
+const ATTR_HOST_REGISTER_SUPPORTED: i32 = 99;
+
+// CUDA 13's versioned batch API uses 64-bit unified virtual addresses.
+// Keep the exact v2 ABI distinct from the original symbol (which has
+// an extra failure-index parameter).
+#[repr(C)]
+struct CopyAttributes {
+    source_order: i32,
+    source_location: [i32; 2],
+    destination_location: [i32; 2],
+    flags: u32,
+}
+type CopyBatch = unsafe extern "C" fn(
+    *mut u64,
+    *mut u64,
+    *mut usize,
+    usize,
+    *mut CopyAttributes,
+    *mut usize,
+    usize,
+    Handle,
+) -> Status;
 
 struct Api {
     _library: Library,
@@ -37,6 +65,7 @@ struct Api {
     unregister: Unary,
     mapped_pointer: unsafe extern "C" fn(*mut u64, Handle, u32) -> Status,
     zero: unsafe extern "C" fn(u64, u8, usize, Handle) -> Status,
+    batch: Option<CopyBatch>,
     h2d: unsafe extern "C" fn(u64, *const c_void, usize, Handle) -> Status,
     d2h: unsafe extern "C" fn(Handle, u64, usize, Handle) -> Status,
 }
@@ -85,6 +114,10 @@ impl Api {
                 unregister: symbol!("cuMemHostUnregister"),
                 mapped_pointer: symbol!("cuMemHostGetDevicePointer_v2"),
                 zero: symbol!("cuMemsetD8Async"),
+                batch: library
+                    .get::<CopyBatch>(b"cuMemcpyBatchAsync_v2\0")
+                    .ok()
+                    .map(|symbol| *symbol),
                 h2d: symbol!("cuMemcpyHtoDAsync_v2"),
                 d2h: symbol!("cuMemcpyDtoHAsync_v2"),
                 _library: library,
@@ -101,6 +134,8 @@ pub struct Cuda {
     stream: Handle,
     event: Handle,
     shared: bool,
+    host_import: bool,
+    unified_addressing: bool,
 }
 
 enum Host {
@@ -109,7 +144,7 @@ enum Host {
 }
 
 impl Host {
-    fn pointer(&self) -> *mut u8 {
+    const fn pointer(&self) -> *mut u8 {
         match self {
             Self::Pinned(pointer) => pointer.as_ptr(),
             Self::Imported(memory) => memory.as_ptr(),
@@ -128,20 +163,20 @@ pub struct Allocation {
 }
 
 impl Allocation {
-    /// Native CUdeviceptr.
-    #[must_use]
+    /// Native `CUdeviceptr`.
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn address(&self) -> u64 {
         self.address
     }
     /// Logical buffer size.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn len(&self) -> usize {
         self.bytes
     }
     /// Allocations are nonempty.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 }
 
@@ -177,7 +212,7 @@ impl Cuda {
         // SAFETY: driver initialization and writable count pointer.
         unsafe {
             check((api.init)(0))?;
-            check((api.device_count)(&mut count))?;
+            check((api.device_count)(&raw mut count))?;
         }
         u32::try_from(count).map_err(|_| Error::Range)
     }
@@ -192,17 +227,37 @@ impl Cuda {
         let mut context = std::ptr::null_mut();
         let mut integrated = 0;
         let mut mapping = 0;
-        // SAFETY: all output pointers live; CUDA device attributes 18 and 19
-        // are INTEGRATED and CAN_MAP_HOST_MEMORY.
+        let mut unified_addressing = 0;
+        let mut host_import = 0;
+        // SAFETY: all output pointers are live; the driver ABI defines these
+        // capability attributes independently of CPU architecture.
         unsafe {
             check((api.init)(0))?;
             check((api.device_get)(
-                &mut device,
+                &raw mut device,
                 i32::try_from(ordinal).map_err(|_| Error::Range)?,
             ))?;
-            check((api.attribute)(&mut integrated, 18, device))?;
-            check((api.attribute)(&mut mapping, 19, device))?;
-            check((api.retain)(&mut context, device))?;
+            check((api.attribute)(
+                &raw mut integrated,
+                ATTR_INTEGRATED,
+                device,
+            ))?;
+            check((api.attribute)(
+                &raw mut mapping,
+                ATTR_CAN_MAP_HOST_MEMORY,
+                device,
+            ))?;
+            check((api.attribute)(
+                &raw mut unified_addressing,
+                ATTR_UNIFIED_ADDRESSING,
+                device,
+            ))?;
+            check((api.attribute)(
+                &raw mut host_import,
+                ATTR_HOST_REGISTER_SUPPORTED,
+                device,
+            ))?;
+            check((api.retain)(&raw mut context, device))?;
         }
         let mut this = Self {
             api,
@@ -211,17 +266,19 @@ impl Cuda {
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
             shared: integrated != 0 && mapping != 0,
+            host_import: host_import != 0,
+            unified_addressing: unified_addressing != 0,
         };
         // SAFETY: retained context is live; partial construction is cleaned
         // by Drop even if stream/event initialization fails.
         unsafe {
             check((this.api.current)(context))?;
             check((this.api.stream_create)(
-                &mut this.stream,
+                &raw mut this.stream,
                 STREAM_NON_BLOCKING,
             ))?;
             check((this.api.event_create)(
-                &mut this.event,
+                &raw mut this.event,
                 EVENT_BLOCKING_NO_TIMING,
             ))?;
         }
@@ -229,24 +286,24 @@ impl Cuda {
     }
 
     /// Whether host/device allocations may directly share physical memory.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn shared_memory(&self) -> bool {
         self.shared
     }
 
-    /// Native CUstream for scoped external-library submission.
-    #[must_use]
+    /// Native `CUstream` for scoped external-library submission.
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn stream(&self) -> Handle {
         self.stream
     }
 
-    /// Native CUcontext for interop within a scoped submission.
-    #[must_use]
+    /// Native `CUcontext` for interop within a scoped submission.
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn context(&self) -> Handle {
         self.context
     }
 
-    fn reserve(&self, bytes: usize, host_bytes: usize, available: Memory) -> Result<Memory> {
+    const fn reserve(&self, bytes: usize, host_bytes: usize, available: Memory) -> Result<Memory> {
         let cost = Memory {
             host: host_bytes,
             device: if self.shared && host_bytes != 0 {
@@ -276,12 +333,12 @@ impl Cuda {
                 && self.shared
             {
                 check((self.api.mapped_pointer)(
-                    &mut a.address,
+                    &raw mut a.address,
                     h.pointer().cast(),
                     0,
                 ))?;
             } else {
-                check((self.api.alloc)(&mut a.address, bytes))?;
+                check((self.api.alloc)(&raw mut a.address, bytes))?;
                 a.owns_device = true;
             }
         }
@@ -302,7 +359,7 @@ unsafe impl Backend for Cuda {
         Capabilities {
             backend: "cuda",
             shared_host_memory: self.shared,
-            host_import: true,
+            host_import: self.host_import,
             import_alignment: None,
         }
     }
@@ -325,7 +382,7 @@ unsafe impl Backend for Cuda {
             // exposing any host slices.
             unsafe {
                 check((self.api.host_alloc)(
-                    &mut raw,
+                    &raw mut raw,
                     bytes,
                     if self.shared { HOST_DEVICE_MAP } else { 0 },
                 ))?;
@@ -350,6 +407,9 @@ unsafe impl Backend for Cuda {
         memory: HostMemory,
         available: Memory,
     ) -> Result<(Allocation, Memory)> {
+        if !self.host_import {
+            return Err(Error::Unsupported);
+        }
         let bytes = memory.len();
         let cost = self.reserve(bytes, memory.allocated_bytes(), available)?;
         // SAFETY: memory is initialized, uniquely owned and remains live until
@@ -363,7 +423,16 @@ unsafe impl Backend for Cuda {
         }
         let a = self.create(bytes, Some(Host::Imported(memory)))?;
         // SAFETY: imported storage is exclusively owned by this lane.
-        let result = unsafe { self.upload(&a) };
+        let result = unsafe {
+            self.transfer(
+                &[Transfer {
+                    allocation: &a,
+                    offset: 0,
+                    len: bytes,
+                }],
+                TransferDirection::Upload,
+            )
+        };
         // SAFETY: owning lane; ordered work must finish before reuse.
         unsafe { self.finish() }?;
         result?;
@@ -383,57 +452,115 @@ unsafe impl Backend for Cuda {
         Ok(())
     }
 
-    unsafe fn host_write<'a>(&mut self, a: &'a mut Allocation) -> Result<&'a mut [u8]> {
-        let pointer = Self::pointer(a)?;
-        // SAFETY: initialized host storage, exclusive runtime borrow, no
-        // outstanding native commands access this allocation.
-        Ok(unsafe { std::slice::from_raw_parts_mut(pointer, a.bytes) })
+    unsafe fn host_pointer(&mut self, a: &Allocation) -> Result<NonNull<u8>> {
+        NonNull::new(Self::pointer(a)?).ok_or(Error::Unsupported)
     }
 
-    unsafe fn upload(&mut self, a: &Allocation) -> Result<()> {
-        let pointer = Self::pointer(a)?;
-        if a.owns_device {
-            // SAFETY: valid pinned source and bounded device destination.
-            unsafe {
-                check((self.api.h2d)(
-                    a.address,
-                    pointer.cast(),
-                    a.bytes,
+    unsafe fn transfer(
+        &mut self,
+        regions: &[Transfer<'_, Allocation>],
+        direction: TransferDirection,
+    ) -> Result<()> {
+        // Validate every region before submitting any work. The runtime
+        // excludes overlapping ranges, so copies within the batch are independent.
+        let mut destinations = Vec::with_capacity(regions.len());
+        let mut sources = Vec::with_capacity(regions.len());
+        let mut sizes = Vec::with_capacity(regions.len());
+        for region in regions {
+            let allocation = region.allocation;
+            let host = Self::pointer(allocation)?;
+            if region.len == 0
+                || region
+                    .offset
+                    .checked_add(region.len)
+                    .is_none_or(|end| end > allocation.bytes)
+            {
+                return Err(Error::Range);
+            }
+            if !allocation.owns_device {
+                continue;
+            }
+            let device = allocation
+                .address
+                .checked_add(u64::try_from(region.offset).map_err(|_| Error::Range)?)
+                .ok_or(Error::Range)?;
+            // SAFETY: bounded offset in pinned live host memory.
+            let host = u64::try_from(unsafe { host.add(region.offset) }.expose_provenance())
+                .map_err(|_| Error::Range)?;
+            let (destination, source) = match direction {
+                TransferDirection::Upload => (device, host),
+                TransferDirection::Download => (host, device),
+            };
+            destinations.push(destination);
+            sources.push(source);
+            sizes.push(region.len);
+        }
+        if sizes.is_empty() {
+            return Ok(());
+        }
+        if self.unified_addressing
+            && let Some(batch) = self.api.batch
+        {
+            let mut attributes = CopyAttributes {
+                source_order: 1,
+                source_location: [0; 2],
+                destination_location: [0; 2],
+                flags: 0,
+            };
+            let mut first = 0;
+            // SAFETY: versioned CUDA 13 ABI. The driver consumes descriptor
+            // arrays during the call; allocations remain leased through finish.
+            return unsafe {
+                check(batch(
+                    destinations.as_mut_ptr(),
+                    sources.as_mut_ptr(),
+                    sizes.as_mut_ptr(),
+                    sizes.len(),
+                    &raw mut attributes,
+                    &raw mut first,
+                    1,
                     self.stream,
-                ))?;
+                ))
+            };
+        }
+        // Older devices/drivers need not support batch DMA. Submit independent
+        // copies to the same stream with one final completion event.
+        for ((destination, source), size) in destinations.into_iter().zip(sources).zip(sizes) {
+            // SAFETY: all addresses/lengths checked above, native memory is live.
+            unsafe {
+                match direction {
+                    TransferDirection::Upload => check((self.api.h2d)(
+                        destination,
+                        std::ptr::with_exposed_provenance(
+                            usize::try_from(source).map_err(|_| Error::Range)?,
+                        ),
+                        size,
+                        self.stream,
+                    ))?,
+                    TransferDirection::Download => check((self.api.d2h)(
+                        std::ptr::with_exposed_provenance_mut(
+                            usize::try_from(destination).map_err(|_| Error::Range)?,
+                        ),
+                        source,
+                        size,
+                        self.stream,
+                    ))?,
+                }
             }
         }
         Ok(())
-    }
-
-    unsafe fn download(&mut self, a: &Allocation) -> Result<()> {
-        let pointer = Self::pointer(a)?;
-        if a.owns_device {
-            // SAFETY: valid pinned destination and bounded device source.
-            unsafe {
-                check((self.api.d2h)(
-                    pointer.cast(),
-                    a.address,
-                    a.bytes,
-                    self.stream,
-                ))?;
-            }
-        }
-        Ok(())
-    }
-
-    unsafe fn host_read<'a>(&mut self, a: &'a Allocation) -> Result<&'a [u8]> {
-        let pointer = Self::pointer(a)?;
-        // SAFETY: completion established before host access; initialized memory.
-        Ok(unsafe { std::slice::from_raw_parts(pointer, a.bytes) })
     }
 
     unsafe fn finish(&mut self) -> Result<()> {
         // SAFETY: event and stream belong to the current context. Blocking
         // event synchronization sleeps rather than polling the device.
         unsafe {
-            check((self.api.event_record)(self.event, self.stream))?;
-            check((self.api.event_sync)(self.event))
+            let result = check((self.api.event_record)(self.event, self.stream))
+                .and_then(|()| check((self.api.event_sync)(self.event)));
+            if result.is_err() {
+                let _ = (self.api.stream_sync)(self.stream);
+            }
+            result
         }
     }
 }

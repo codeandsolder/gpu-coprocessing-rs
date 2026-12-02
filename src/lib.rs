@@ -2,6 +2,7 @@
 //! lane; codecs and other domain algorithms remain in their callers.
 mod completion;
 mod host;
+mod mapping;
 mod runtime;
 
 #[cfg(feature = "cuda")]
@@ -11,7 +12,11 @@ pub mod vulkan;
 
 pub use completion::Completion;
 pub use host::HostMemory;
-pub use runtime::{Backend, Buffer, Capabilities, Device, Limits, Memory, Placement, Statistics};
+pub use mapping::{HostAccess, HostBatch, Region};
+pub use runtime::{
+    Backend, Buffer, Capabilities, Device, Limits, Memory, Placement, Statistics, Transfer,
+    TransferDirection,
+};
 
 /// An allocation, execution or admission failure.
 #[derive(Debug, Clone, PartialEq, Eq)]

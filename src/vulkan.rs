@@ -1,9 +1,12 @@
 //! Vulkan compute backend with topology-aware coherent host memory, explicit
 //! staging on discrete devices and caller-owned host allocations where the
-//! device supports VK_EXT_external_memory_host.
-use crate::{Backend, Capabilities, Error, HostMemory, Memory, Placement, Result};
+//! device supports `VK_EXT_external_memory_host`.
+use crate::{
+    Backend, Capabilities, Error, HostMemory, Memory, Placement, Result, Transfer,
+    TransferDirection,
+};
 use ash::{Entry, vk};
-use std::{ffi::CStr, ptr::NonNull, sync::Arc};
+use std::{collections::HashMap, ffi::CStr, ptr::NonNull, sync::Arc};
 
 fn driver(error: vk::Result) -> Error {
     Error::Driver(format!("Vulkan {error:?}"))
@@ -12,6 +15,58 @@ fn driver(error: vk::Result) -> Error {
 struct Instance {
     _entry: Entry,
     raw: ash::Instance,
+}
+
+impl Instance {
+    fn host_import_alignment(&self, physical: vk::PhysicalDevice) -> Result<usize> {
+        // SAFETY: physical device belongs to this live instance.
+        unsafe {
+            let extension = self
+                .raw
+                .enumerate_device_extension_properties(physical)
+                .map_err(driver)?
+                .iter()
+                .any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr())
+                        == ash::ext::external_memory_host::NAME
+                });
+            let mut import_alignment = 0;
+            if extension {
+                let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                self.raw.get_physical_device_properties2(
+                    physical,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut host_props),
+                );
+                let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+                let mut external = vk::ExternalBufferProperties::default();
+                self.raw.get_physical_device_external_buffer_properties(
+                    physical,
+                    &info,
+                    &mut external,
+                );
+                if external
+                    .external_memory_properties
+                    .external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                    && !external
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+                {
+                    import_alignment =
+                        usize::try_from(host_props.min_imported_host_pointer_alignment)
+                            .map_err(|_| Error::Range)?;
+                }
+            }
+            Ok(import_alignment)
+        }
+    }
 }
 
 impl Drop for Instance {
@@ -226,19 +281,19 @@ pub struct Allocation {
 
 impl Allocation {
     /// Native storage buffer.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn buffer(&self) -> vk::Buffer {
         self.device.buffer
     }
     /// Logical length, not padded native transfer size.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn len(&self) -> usize {
         self.bytes
     }
     /// Allocations are nonempty.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 
     fn host_buffer(&self) -> Result<&RawBuffer> {
@@ -290,49 +345,7 @@ impl Vulkan {
                 .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or(Error::Unsupported)?;
             let family = u32::try_from(family).map_err(|_| Error::Range)?;
-            let extension = instance
-                .raw
-                .enumerate_device_extension_properties(physical)
-                .map_err(driver)?
-                .iter()
-                .any(|e| {
-                    CStr::from_ptr(e.extension_name.as_ptr())
-                        == ash::ext::external_memory_host::NAME
-                });
-            let mut import_alignment = 0;
-            if extension {
-                let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                instance.raw.get_physical_device_properties2(
-                    physical,
-                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut host_props),
-                );
-                let info = vk::PhysicalDeviceExternalBufferInfo::default()
-                    .usage(
-                        vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::TRANSFER_SRC
-                            | vk::BufferUsageFlags::TRANSFER_DST,
-                    )
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-                let mut external = vk::ExternalBufferProperties::default();
-                instance.raw.get_physical_device_external_buffer_properties(
-                    physical,
-                    &info,
-                    &mut external,
-                );
-                if external
-                    .external_memory_properties
-                    .external_memory_features
-                    .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-                    && !external
-                        .external_memory_properties
-                        .external_memory_features
-                        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
-                {
-                    import_alignment =
-                        usize::try_from(host_props.min_imported_host_pointer_alignment)
-                            .map_err(|_| Error::Range)?;
-                }
-            }
+            let import_alignment = instance.host_import_alignment(physical)?;
             let priority = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
@@ -394,7 +407,7 @@ impl Vulkan {
     }
 
     /// Minimum host pointer alignment for imported allocations, if supported.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn import_alignment(&self) -> Option<usize> {
         if self.import_alignment == 0 {
             None
@@ -404,19 +417,19 @@ impl Vulkan {
     }
 
     /// Native logical device, for creating application-specific pipelines.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub fn native_device(&self) -> &ash::Device {
         &self.owner.device
     }
 
     /// Native physical device.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn physical_device(&self) -> vk::PhysicalDevice {
         self.physical
     }
 
     /// Native instance for querying device properties.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub fn native_instance(&self) -> &ash::Instance {
         &self.owner.instance.raw
     }
@@ -513,22 +526,6 @@ impl Vulkan {
             .map(|(index, _)| index)
             .ok_or(Error::Unsupported)
     }
-
-    fn copy(&mut self, from: &RawBuffer, to: &RawBuffer) -> Result<()> {
-        let size = u64::try_from(from.size).map_err(|_| Error::Range)?;
-        // SAFETY: distinct valid same-sized buffers with transfer usage.
-        unsafe {
-            self.record(|d, cmd| {
-                d.cmd_copy_buffer(
-                    cmd,
-                    from.buffer,
-                    to.buffer,
-                    &[vk::BufferCopy::default().size(size)],
-                );
-                Ok(())
-            })
-        }
-    }
 }
 
 // SAFETY: native allocations retain their logical device; the owning lane
@@ -618,7 +615,9 @@ unsafe impl Backend for Vulkan {
         if allocated > available.host {
             return Err(Error::Budget);
         }
-        if memory.alignment() < self.import_alignment || allocated % self.import_alignment != 0 {
+        if memory.alignment() < self.import_alignment
+            || !allocated.is_multiple_of(self.import_alignment)
+        {
             return Err(Error::Range);
         }
         let mut buffer = RawBuffer::new(Arc::clone(&self.owner), size, true)?;
@@ -633,7 +632,7 @@ unsafe impl Backend for Vulkan {
                 self.owner.device.handle(),
                 vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
                 memory.as_ptr().cast(),
-                &mut properties,
+                &raw mut properties,
             )
         };
         if status != vk::Result::SUCCESS {
@@ -677,30 +676,55 @@ unsafe impl Backend for Vulkan {
         }
     }
 
-    unsafe fn host_write<'a>(&mut self, allocation: &'a mut Allocation) -> Result<&'a mut [u8]> {
-        let pointer = allocation.host_buffer()?.pointer()?;
-        // SAFETY: exclusive host access after completed native work.
-        Ok(unsafe { std::slice::from_raw_parts_mut(pointer, allocation.bytes) })
+    unsafe fn host_pointer(&mut self, allocation: &Allocation) -> Result<NonNull<u8>> {
+        NonNull::new(allocation.host_buffer()?.pointer()?).ok_or(Error::Unsupported)
     }
 
-    unsafe fn upload(&mut self, allocation: &Allocation) -> Result<()> {
-        if let Some(staging) = &allocation.staging {
-            self.copy(staging, &allocation.device)?;
+    unsafe fn transfer(
+        &mut self,
+        regions: &[Transfer<'_, Allocation>],
+        direction: TransferDirection,
+    ) -> Result<()> {
+        let mut copies = HashMap::<_, Vec<vk::BufferCopy>>::new();
+        for region in regions {
+            let allocation = region.allocation;
+            allocation.host_buffer()?;
+            if region.len == 0
+                || region
+                    .offset
+                    .checked_add(region.len)
+                    .is_none_or(|end| end > allocation.bytes)
+            {
+                return Err(Error::Range);
+            }
+            if let Some(staging) = &allocation.staging {
+                let (source, destination) = match direction {
+                    TransferDirection::Upload => (staging.buffer, allocation.device.buffer),
+                    TransferDirection::Download => (allocation.device.buffer, staging.buffer),
+                };
+                let offset = u64::try_from(region.offset).map_err(|_| Error::Range)?;
+                let size = u64::try_from(region.len).map_err(|_| Error::Range)?;
+                copies.entry((source, destination)).or_default().push(
+                    vk::BufferCopy::default()
+                        .src_offset(offset)
+                        .dst_offset(offset)
+                        .size(size),
+                );
+            }
         }
-        Ok(())
-    }
-
-    unsafe fn download(&mut self, allocation: &Allocation) -> Result<()> {
-        if let Some(staging) = &allocation.staging {
-            self.copy(&allocation.device, staging)?;
+        if copies.is_empty() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    unsafe fn host_read<'a>(&mut self, allocation: &'a Allocation) -> Result<&'a [u8]> {
-        let pointer = allocation.host_buffer()?.pointer()?;
-        // SAFETY: coherent host mapping and completed native accesses.
-        Ok(unsafe { std::slice::from_raw_parts(pointer, allocation.bytes) })
+        // SAFETY: valid distinct host/device mirrors; independent in-bounds
+        // copies, all recorded in one command buffer and fenced by the runtime.
+        unsafe {
+            self.record(|device, command| {
+                for ((source, destination), regions) in &copies {
+                    device.cmd_copy_buffer(command, *source, *destination, regions);
+                }
+                Ok(())
+            })
+        }
     }
 
     unsafe fn finish(&mut self) -> Result<()> {

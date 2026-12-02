@@ -12,7 +12,12 @@ native CAS compression and decompression (codeandsolder/sccache-deduplicated
 - Budgets distinguish pinned/mapped host bytes and distinct device bytes;
   shared allocations are not double-charged. Runtime metadata and driver
   internal allocation granularity are separate from logical buffer budgets.
-- A safe host callback never overlaps native work on its allocation.
+- A safe host callback or off-lane mapping never overlaps native work on
+  its allocation. Disjoint regions are validated once; mapped allocations
+  are excluded from native submissions. Release commands bypass queue
+  admission so a full queue cannot deadlock ownership return.
+- Explicit shutdown waits for the native lane to destroy its device and
+  instance before the process exits.
 - Import transfers ownership rather than retaining a caller's borrowed pointer.
   Imported allocation backing survives native unregistration/free.
 - A driver-completion failure poisons the lane; subsequent normal work is
@@ -31,11 +36,10 @@ native CAS compression and decompression (codeandsolder/sccache-deduplicated
    Renoir (Vulkan shared memory), and Vulkan discrete. Test asynchronous
    completion, pressure, device loss, and imported-memory lifetime.
 2. Generalize ordered lanes to explicit multi-stream batches with transfer
-   dependencies, in-flight accounting and completion wakeups. Add compact
-   scatter/gather DMA (CUDA batch copy) and Vulkan multi-region copies.
-3. Expose host IO leases that can be filled/read off the native lane without
-   staging copies, while preventing concurrent device access. Measure
-   overhead against the existing persistent pinned DMA benchmarks.
+   dependencies, in-flight accounting and completion wakeups. Exact-range
+   CUDA batched DMA and Vulkan multi-region copies are now implemented.
+3. Measure off-lane host IO leases against the existing persistent pinned
+   DMA benchmarks, including latency under multiple independent jobs.
 4. Implement sccache codec executor using this library and separate
    nvCOMP adapter; portable Vulkan decoder is a separate algorithm project.
    Evaluate codec and frame size independently, maintain decoded content
