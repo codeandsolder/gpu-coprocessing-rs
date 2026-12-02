@@ -5,11 +5,28 @@ on:
     branches: [main]
   merge_group:
     branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@dbae7fc1a0c4449b6ac69e913edadd2a4ad39cfd # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@31df841e7e430e9d22934d481d2269455d0d11a7 # main
     with:
-      cargo-args: --locked --workspace --all-targets --all-features
-      allow-test-panics: true
+      rustflags: ""
+      rust-targets: aarch64-unknown-linux-gnu
+      strict-suites: |
+        [{"name":"runtime","cargo":["--locked","--workspace","--all-targets","--all-features"]}]
+      test-suites: |
+        [{"name":"runtime","cargo":["--locked","--workspace","--all-features"]}]
+      command: cargo check --locked --workspace --all-targets --all-features --target aarch64-unknown-linux-gnu
+  merge-gate:
+    name: GPU runtime merge gate
+    needs: [strict-rust]
+    if: ${{ always() }}
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@31df841e7e430e9d22934d481d2269455d0d11a7 # main
+    with:
+      needs-json: ${{ toJSON(needs) }}
+      expected-results: |
+        [["strict-rust","success"]]

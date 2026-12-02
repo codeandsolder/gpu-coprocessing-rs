@@ -5,7 +5,9 @@ use std::{
 };
 
 /// An initialized, aligned host allocation whose ownership can be transferred
-/// into a device mapping. Alignment and padded size must satisfy the backend's
+/// into a device mapping.
+///
+/// Alignment and padded size must satisfy the backend's
 /// import capabilities (including the host page size).
 pub struct HostMemory {
     pointer: NonNull<u8>,
@@ -39,46 +41,46 @@ impl HostMemory {
     }
 
     /// The logical bytes.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
+    #[must_use = "Use the returned value or explicitly discard it"]
+    pub const fn bytes(&self) -> &[u8] {
         // SAFETY: uniquely owned initialized allocation, valid logical extent.
         unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
     }
 
     /// The logical bytes, exclusively borrowed.
-    #[must_use]
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
+    #[must_use = "Use the returned value or explicitly discard it"]
+    pub const fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: exclusive borrow and initialized allocation.
         unsafe { std::slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
     }
 
     /// Actual allocation size, including alignment padding.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn allocated_bytes(&self) -> usize {
         self.layout.size()
     }
 
     /// Allocation alignment.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn alignment(&self) -> usize {
         self.layout.align()
     }
 
     /// Logical length.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn len(&self) -> usize {
         self.len
     }
 
     /// Allocations are never empty.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn is_empty(&self) -> bool {
         false
     }
 
     /// Pointer for native import. Dereferencing requires the appropriate
     /// ownership and synchronization guarantees.
-    #[must_use]
+    #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn as_ptr(&self) -> *mut u8 {
         self.pointer.as_ptr()
     }
