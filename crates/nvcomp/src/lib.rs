@@ -44,8 +44,8 @@ pub enum EncodingOutput {
     #[default]
     Scatter,
     /// Use a device prefix scan and parallel copy, then download a single
-    /// compact extent. Reserves an additional encoded-sized host/device
-    /// allocation. This is most useful for thousands of small frames.
+    /// compact extent into the consumed input arena. This is most useful
+    /// for thousands of small frames.
     Compact,
 }
 
@@ -70,8 +70,8 @@ impl Zstd {
 
     /// Allocate a reusable, independent batch arena on the selected device.
     /// The memory budget includes plain, encoded, descriptor and scratch
-    /// allocations and optional compaction buffer; no codec allocation is
-    /// hidden from the runtime.
+    /// allocations, including any enlargement for compaction. No codec
+    /// allocation is hidden from the runtime.
     ///
     /// # Errors
     /// Returns geometry, native workspace, admission or memory errors.
@@ -96,37 +96,48 @@ impl Zstd {
             })
         }?
         .await?;
-        let [plain, encoded, metadata, mut scratch] = geometry.arena_sizes()?;
-        let extra = if output == EncodingOutput::Compact {
-            scratch = scratch.max(compact::workspace(frames)?);
-            encoded
+        let compact = output == EncodingOutput::Compact;
+        let [plain, encoded, metadata, scratch] = arena_sizes(geometry, compact)?;
+        let encoded_placement = if compact && !workload.decodes() {
+            Placement::Device
         } else {
-            0
+            Placement::HostDevice
         };
         let host = plain
-            .checked_add(encoded)
-            .and_then(|n| n.checked_add(metadata))
-            .and_then(|n| n.checked_add(extra))
+            .checked_add(metadata)
+            .and_then(|n| {
+                n.checked_add(if encoded_placement == Placement::Device {
+                    0
+                } else {
+                    encoded
+                })
+            })
             .ok_or(Error::Range)?;
         let limit = device.limits().memory;
         if host > limit.host || scratch > limit.device {
             return Err(Error::Budget);
         }
+
         Ok(Batch {
             device: device.clone(),
             api,
             geometry,
             plain: device.allocate(plain, Placement::HostDevice)?.await?,
-            encoded: device.allocate(encoded, Placement::HostDevice)?.await?,
+            encoded: device.allocate(encoded, encoded_placement)?.await?,
             metadata: device.allocate(metadata, Placement::HostDevice)?.await?,
             scratch: device.allocate(scratch, Placement::Device)?.await?,
-            compact: if extra == 0 {
-                None
-            } else {
-                Some(device.allocate(extra, Placement::HostDevice)?.await?)
-            },
+            compact,
         })
     }
+}
+
+fn arena_sizes(geometry: Geometry, compact: bool) -> Result<[usize; 4]> {
+    let [mut plain, encoded, metadata, mut scratch] = geometry.arena_sizes()?;
+    if compact {
+        plain = plain.max(encoded);
+        scratch = scratch.max(compact::workspace(geometry.frames)?);
+    }
+    Ok([plain, encoded, metadata, scratch])
 }
 
 /// One reusable batch arena. Multiple independently owned arenas share the
@@ -139,7 +150,7 @@ pub struct Batch {
     encoded: Buffer<Cuda>,
     metadata: Buffer<Cuda>,
     scratch: Buffer<Cuda>,
-    compact: Option<Buffer<Cuda>>,
+    compact: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -374,17 +385,13 @@ impl Batch {
         let count = plan.frames.len();
         let api = self.api;
         let descriptors = Descriptors::new(count)?;
-        let mut buffers = vec![
+        let buffers = [
             self.plain.clone(),
             self.encoded.clone(),
             self.metadata.clone(),
             self.scratch.clone(),
         ];
-        if !direction.decode()
-            && let Some(packed) = &self.compact
-        {
-            buffers.push(packed.clone());
-        }
+        let compact = self.compact && !direction.decode();
         let size_offset = if direction.decode() {
             descriptors.actual
         } else {
@@ -418,7 +425,15 @@ impl Batch {
         let ((), mapping) = unsafe {
             self.device
                 .submit_mapped_readback(input, &buffers, &readback, move |cuda, buffers| {
-                    submit(cuda, buffers, api, geometry, descriptors, direction, &plan)
+                    submit(
+                        cuda,
+                        buffers,
+                        api,
+                        geometry,
+                        descriptors,
+                        (direction, compact),
+                        &plan,
+                    )
                 })
         }?
         .await?;
@@ -437,12 +452,12 @@ impl Batch {
             // Encoding needs one additional transfer once sizes are known.
             // Compaction has already completed on the same native stream.
             drop(mapping.release()?);
-            if let Some(buffer) = &self.compact {
+            if compact {
                 let ranges = packed_ranges(sizes, compact::ALIGNMENT)?;
                 let end = ranges.last().ok_or(Error::Range)?.end;
                 let mapping = self
                     .device
-                    .map(&[Region::new(buffer, 0, end)?], HostAccess::Read)?
+                    .map(&[Region::new(&self.plain, 0, end)?], HostAccess::Read)?
                     .await?;
                 (mapping, Some(ranges))
             } else {
@@ -673,15 +688,13 @@ fn submit(
     api: &Api,
     geometry: Geometry,
     layout: Descriptors,
-    direction: Direction,
+    operation: (Direction, bool),
     layout_plan: &Plan,
 ) -> Result<()> {
-    let [plain, encoded, metadata, scratch, extra @ ..] = buffers else {
+    let (direction, compact) = operation;
+    let [plain, encoded, metadata, scratch] = buffers else {
         return Err(Error::Range);
     };
-    if extra.len() > 1 || (direction.decode() && !extra.is_empty()) {
-        return Err(Error::Range);
-    }
     if layout.bytes > metadata.len() || layout.count != layout_plan.frames.len() {
         return Err(Error::Range);
     }
@@ -746,11 +759,11 @@ fn submit(
         }
     };
     ffi::check(status, "submit")?;
-    if let [packed] = extra {
+    if compact {
         // SAFETY: all buffers belong to the same reserved arena. The vendor
-        // encode and both compaction kernels run on the selected stream;
-        // scratch is no longer needed by the codec when the kernels start.
-        unsafe { compact::submit(cuda, encoded, packed, metadata, scratch, geometry, layout) }?;
+        // encode and compaction kernels run on the selected stream. Neither
+        // the consumed plain input nor codec scratch is needed after encoding.
+        unsafe { compact::submit(cuda, encoded, plain, metadata, scratch, geometry, layout) }?;
     }
     Ok(())
 }
@@ -758,6 +771,35 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_arena_reuses_consumed_input_and_checks_bounds() -> Result<()> {
+        let geometry = Geometry {
+            frames: 3,
+            frame_bytes: 64,
+            workload: Workload::Both,
+            encoded_bound: 79,
+            plain_alignment: 16,
+            encoded_alignment: 16,
+            plain_stride: 64,
+            encoded_stride: 80,
+            encode_scratch: 1,
+            decode_scratch: 1,
+        };
+        assert_eq!(arena_sizes(geometry, false)?, [192, 240, 132, 1]);
+        assert_eq!(arena_sizes(geometry, true)?, [240, 240, 132, 32]);
+        let larger_input = Geometry {
+            plain_stride: 128,
+            ..geometry
+        };
+        assert_eq!(arena_sizes(larger_input, true)?, [384, 240, 132, 32]);
+        let overflowing = Geometry {
+            frames: usize::MAX,
+            ..geometry
+        };
+        assert_eq!(arena_sizes(overflowing, true), Err(Error::Range));
+        Ok(())
+    }
+
     #[test]
     fn packed_ranges_preserve_alignment_and_reject_overflow() -> Result<()> {
         assert_eq!(

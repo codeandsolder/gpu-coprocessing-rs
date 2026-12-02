@@ -1,0 +1,4 @@
+arenas=1 chunk=262144 frames=96 output=Compact pinned=75507840 device=262586183
+verified encode: objects=31 frames=103 stored_bytes=7524726
+verified decode: objects=31 frames=103 stored_bytes=7907037
+peak_in_flight=1

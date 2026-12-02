@@ -442,6 +442,30 @@ fn independent_work_overtakes_conflicts_and_preserves_order() -> Result<()> {
 
 #[test]
 fn failed_fence_poisoning_preserves_dependency_order() -> Result<()> {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+    struct DropWitness(Arc<AtomicBool>);
+    impl Drop for DropWitness {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct CheckWake {
+        dropped: Arc<AtomicBool>,
+        seen: mpsc::Sender<bool>,
+    }
+    impl Wake for CheckWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.seen.send(self.dropped.load(Ordering::Acquire));
+        }
+    }
     let device = device(64, 8)?;
     let buffer = device.allocate(64, Placement::HostDevice)?.wait()?;
     let (release, gate) = mpsc::channel();
@@ -456,18 +480,37 @@ fn failed_fence_poisoning_preserves_dependency_order() -> Result<()> {
     seen.recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| Error::Closed)?;
     let (executed, observed) = mpsc::channel();
-    // SAFETY: dependent command cannot start before the earlier fence.
-    let later = unsafe {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let witness = DropWitness(Arc::clone(&dropped));
+    // SAFETY: the mock touches no native resources, and the dependent
+    // command cannot start before the earlier fence.
+    let mut later = unsafe {
         device.submit(std::slice::from_ref(&buffer), move |_, _| {
+            drop(witness);
             executed.send(()).map_err(|_| Error::Closed)
         })
     }?;
+    let (wake_seen, wake_observed) = mpsc::channel();
+    let waker = Waker::from(Arc::new(CheckWake {
+        dropped,
+        seen: wake_seen,
+    }));
+    assert!(matches!(
+        Pin::new(&mut later).poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
     release
         .send(Err(Error::Driver("mock completion failure".into())))
         .map_err(|_| Error::Closed)?;
     assert_eq!(
         failed.wait(),
         Err(Error::Driver("mock completion failure".into()))
+    );
+    // The wake itself observes callback destruction, rather than relying
+    // on scheduling a racing waiter to expose early completion publication.
+    assert_eq!(
+        wake_observed.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok(true)
     );
     assert_eq!(later.wait(), Err(Error::Closed));
     assert_ne!(observed.try_recv(), Ok(()));
