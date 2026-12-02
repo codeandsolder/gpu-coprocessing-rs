@@ -20,13 +20,13 @@ vendor scratch allocation is charged to the runtime's budgets.
 
 ```rust,no_run
 use gpu_coprocessing::{Device, Limits, Memory, cuda::Cuda};
-use gpu_coprocessing_nvcomp::{Workload, Zstd};
+use gpu_coprocessing_nvcomp::{EncodingOutput, Workload, Zstd};
 use std::io::Read;
 
 async fn encode(mut source: impl Read, gpu: &Device<Cuda>, codec: Zstd)
     -> gpu_coprocessing::Result<Vec<u8>>
 {
-    let mut batch = codec.batch(gpu, 96, 256 * 1024, Workload::Encode).await?;
+    let mut batch = codec.batch(gpu, 96, 256 * 1024, Workload::Encode, EncodingOutput::Scatter).await?;
     let mut input = batch.prepare_compress(&[4096]).await?;
     source.read_exact(input.frame_mut(0)?)
         .map_err(|error| gpu_coprocessing::Error::Driver(error.to_string()))?;
@@ -51,8 +51,12 @@ submission, then downloads exactly the encoded frame lengths from
 bounded output slots. Trusted decompression packs both input and output,
 so all known output bytes and metadata can be returned by the first
 submission. Output borrows the arena and exposes exact host slices;
-dropping it returns the read mapping to the runtime. No padded-slot
-transfers or per-frame native allocation are required.
+dropping it returns the read mapping to the runtime. No padded-slot transfers or per-frame native allocation are required.
+For many small frames, `EncodingOutput::Compact` reserves an additional
+encoded-sized buffer and uses two CUDA kernels (parallel prefix scan and
+vectorized copy) to enable contiguous readback; use measured workload
+performance to select it instead of scatter DMA. Device scratch is reused
+after the codec completes. The exact Zstd representation is unchanged.
 
 The adapter produces independent standard Zstd frames, not a CAS-specific
 envelope. Wire framing, raw fallback selection, digest, queuing and

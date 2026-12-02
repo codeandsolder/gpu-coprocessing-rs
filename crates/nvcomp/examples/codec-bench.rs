@@ -5,7 +5,7 @@
 mod reference;
 
 use gpu_coprocessing::{Device, Error, Limits, Memory, Result, cuda::Cuda};
-use gpu_coprocessing_nvcomp::{Batch, Workload, Zstd};
+use gpu_coprocessing_nvcomp::{Batch, EncodingOutput, Workload, Zstd};
 use reference::Reference;
 use std::{
     fs,
@@ -298,6 +298,7 @@ struct Config {
     slots: usize,
     rounds: usize,
     workload: Workload,
+    output: EncodingOutput,
 }
 
 impl Config {
@@ -327,6 +328,16 @@ impl Config {
             Some("decode") => Workload::TrustedDecode,
             _ => return Err(Error::Range),
         };
+        let output = match args
+            .next()
+            .map(|value| value.into_string().map_err(|_| Error::Range))
+            .transpose()?
+            .as_deref()
+        {
+            None | Some("scatter") => EncodingOutput::Scatter,
+            Some("compact") => EncodingOutput::Compact,
+            _ => return Err(Error::Range),
+        };
         if chunk == 0 || capacity == 0 || slots == 0 || rounds == 0 || args.next().is_some() {
             return Err(Error::Range);
         }
@@ -338,6 +349,7 @@ impl Config {
             slots,
             rounds,
             workload,
+            output,
         })
     }
 }
@@ -359,12 +371,25 @@ fn main() -> Result<()> {
         |_| Cuda::open(0),
     )?;
     let mut batches = (0..config.slots)
-        .map(|_| block_on(codec.batch(&device, config.capacity, config.chunk, config.workload)))
+        .map(|_| {
+            block_on(codec.batch(
+                &device,
+                config.capacity,
+                config.chunk,
+                config.workload,
+                config.output,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     let stats = device.statistics()?.wait()?;
     eprintln!(
-        "arenas={} chunk={} frames={} pinned={} device={}",
-        config.slots, config.chunk, config.capacity, stats.reserved.host, stats.reserved.device
+        "arenas={} chunk={} frames={} output={:?} pinned={} device={}",
+        config.slots,
+        config.chunk,
+        config.capacity,
+        config.output,
+        stats.reserved.host,
+        stats.reserved.device
     );
     let modes: &[Mode] = match config.workload {
         Workload::Encode => &[Mode::Encode],
