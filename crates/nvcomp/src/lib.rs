@@ -48,7 +48,7 @@ pub enum EncodingOutput {
     /// for thousands of small frames.
     Compact,
     /// Compact directly into the pinned host mirror of the consumed input.
-    /// Eliminates the second DMA and fence, but uses GPU stores over PCIe.
+    /// Eliminates the second DMA and fence, but uses GPU stores over `PCIe`.
     /// Requires CUDA mapped-host-memory support.
     Mapped,
 }
@@ -490,28 +490,9 @@ impl Batch {
         )?;
         let (mapping, packed) = if direction.decode() {
             (mapping, Some(output_ranges))
-        } else if mapped {
-            (mapping, Some(packed_ranges(sizes, compact::ALIGNMENT)?))
         } else {
-            // Encoding needs one additional transfer once sizes are known.
-            // Compaction has already completed on the same native stream.
-            drop(mapping.release()?);
-            if output.compacts() {
-                let ranges = packed_ranges(sizes, compact::ALIGNMENT)?;
-                let end = ranges.last().ok_or(Error::Range)?.end;
-                let mapping = self
-                    .device
-                    .map(&[Region::new(&self.plain, 0, end)?], HostAccess::Read)?
-                    .await?;
-                (mapping, Some(ranges))
-            } else {
-                let regions = output_ranges
-                    .iter()
-                    .zip(sizes)
-                    .map(|(range, len)| Region::new(&self.encoded, range.start, len))
-                    .collect::<Result<Vec<_>>>()?;
-                (self.device.map(&regions, HostAccess::Read)?.await?, None)
-            }
+            self.finish_encoding(output, mapping, output_ranges, sizes)
+                .await?
         };
         Ok(Output {
             mapping,
@@ -519,6 +500,37 @@ impl Batch {
             packed,
             arena: PhantomData,
         })
+    }
+
+    async fn finish_encoding(
+        &self,
+        output: EncodingOutput,
+        mapping: HostBatch<Cuda>,
+        output_ranges: Vec<Range<usize>>,
+        sizes: Vec<usize>,
+    ) -> Result<(HostBatch<Cuda>, Option<Vec<Range<usize>>>)> {
+        if output == EncodingOutput::Mapped {
+            return Ok((mapping, Some(packed_ranges(sizes, compact::ALIGNMENT)?)));
+        }
+        // The DMA paths need a second transfer after lengths are known.
+        // Any compaction has already completed on the same native stream.
+        drop(mapping.release()?);
+        if output == EncodingOutput::Compact {
+            let ranges = packed_ranges(sizes, compact::ALIGNMENT)?;
+            let end = ranges.last().ok_or(Error::Range)?.end;
+            let mapping = self
+                .device
+                .map(&[Region::new(&self.plain, 0, end)?], HostAccess::Read)?
+                .await?;
+            Ok((mapping, Some(ranges)))
+        } else {
+            let regions = output_ranges
+                .iter()
+                .zip(sizes)
+                .map(|(range, len)| Region::new(&self.encoded, range.start, len))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((self.device.map(&regions, HostAccess::Read)?.await?, None))
+        }
     }
 }
 
