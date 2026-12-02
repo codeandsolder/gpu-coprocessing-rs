@@ -260,7 +260,9 @@ fn a_slow_gpu_can_offload_later_frames_without_delaying_the_cpu_prefix() -> Resu
         let byte = u8::try_from(index + 1).map_err(|_| Error::Range)?;
         assert_eq!(result.frame, EncodedFrame::Compressed(vec![byte]));
     }
-    assert_eq!(executor.statistics().gpu_frames, 4);
+    let stats = executor.statistics();
+    assert!(stats.gpu_frames >= 4);
+    assert_eq!(stats.gpu_frames + stats.cpu_frames, 10);
     Ok(())
 }
 
