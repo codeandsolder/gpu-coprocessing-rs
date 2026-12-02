@@ -1,0 +1,81 @@
+# gpu-coprocessing-nvcomp
+
+Optional CUDA Zstandard codec adapter, using the generic resource and
+execution runtime. No SDK, CUDA driver, nvCOMP binaries or headers are
+required at build time. The caller supplies the path to an independently
+installed trusted nvCOMP 5.3 shared library. The adapter verifies its
+reported semantic ABI version (5300) and retains the library for the
+process lifetime. The tested build is 5.3.0.16 for CUDA 13.
+
+## Resource ownership
+
+Open one shared `Device<Cuda>` with bounded pinned-host/device memory,
+pending work and asynchronous execution slots. Load `Zstd` once. Allocate
+one reusable `Batch` per independent in-flight workload. Select
+`Workload::Encode`, `Workload::TrustedDecode` or `Workload::Both`. Each
+arena's frame size and maximum frame count are independent choices.
+Geometry is checked against configured budgets before driver queries;
+every input/output arena, descriptor array and explicitly required
+vendor scratch allocation is charged to the runtime's budgets.
+
+```rust,no_run
+use gpu_coprocessing::{Device, Limits, Memory, cuda::Cuda};
+use gpu_coprocessing_nvcomp::{Workload, Zstd};
+use std::io::Read;
+
+async fn encode(mut source: impl Read, gpu: &Device<Cuda>, codec: Zstd)
+    -> gpu_coprocessing::Result<Vec<u8>>
+{
+    let mut batch = codec.batch(gpu, 96, 256 * 1024, Workload::Encode).await?;
+    let mut input = batch.prepare_compress(&[4096]).await?;
+    source.read_exact(input.frame_mut(0)?)
+        .map_err(|error| gpu_coprocessing::Error::Driver(error.to_string()))?;
+    let output = input.finish().await?;
+    let result = output.frame(0)?.to_vec();
+    output.release().await?;
+    Ok(result)
+}
+```
+
+The example shows one frame for clarity; use many frames per batch and
+multiple independent arenas to amortize launch and scratch costs. The
+prepared input lease exposes exact pinned/shared slices directly, so
+callers can perform asynchronous disk/network IO without a separate
+user-space staging allocation. A synchronous fill convenience method
+is also available. Compression uses one upload/codec/status-readback
+submission, then downloads exactly the encoded frame lengths. Trusted
+decompression includes all known-length output regions in the same
+submission. Output borrows the arena and exposes exact host slices;
+dropping it returns the read mapping to the runtime. No padded-slot
+transfers, per-frame native allocation, or polling loops are required.
+
+The adapter produces independent standard Zstd frames, not a CAS-specific
+envelope. Wire framing, raw fallback selection, digest, queuing and
+deadline/admission policy belong to the consumer. Empty content is an
+application-level special case; this adapter handles nonempty frames.
+
+## Decode boundary
+
+**Do not use the vendor decoder for arbitrary received compressed input.**
+The nvCOMP 5.3 C API explicitly documents undefined behavior for invalid
+or corrupted frames. The decode method is unsafe and requires known-valid,
+dictionary-free supported Zstd data with exact output sizes. Outer framing,
+authenticated transport, decoded-content identity and post-decode hashes
+are not sufficient to establish encoded-frame validity. Use a bounded
+CPU/portable decoder for untrusted input. The adapter checks every returned
+status and length and publishes no partial result. It reserves 1.5 times
+the queried decode workspace, following NVIDIA's documented workaround
+for some high-level Zstd 1.5.6 output; this is not a general validation
+mechanism. The trusted decoder is benchmarked on CPU Zstd level-1 frames.
+See [vendor C API](https://docs.nvidia.com/cuda/nvcomp/c_api.html) and
+[release notes](https://docs.nvidia.com/cuda/nvcomp/release_notes.html).
+
+Vendor library distribution is independent of this MIT OR Apache-2.0
+adapter; no proprietary library/header is vendored.
+
+## Measurement
+
+See [real CAS experiment](../../docs/experiments/20261202-nvcomp/README.md).
+The benchmark uses a dynamically loaded independent CPU Zstd library
+to verify both directions, and runs on the actual device outside the
+managed compiler sandbox. Native ARM hardware remains untested.

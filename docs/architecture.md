@@ -77,20 +77,41 @@ bounded resources until process exit. Do not reopen a quarantined GPU
 repeatedly in one process. Confirmed terminal Vulkan device loss permits
 native destruction.
 
+## Fused mapped native chains
+
+A native mapped-readback command consumes an exclusive host input lease,
+validates the complete allocation access set, uploads the exact host
+regions, executes the native operation and schedules exact readback
+regions under one runtime completion. Input ownership is returned even
+on rejection; the output lease becomes visible only after completion.
+CUDA can use the same stream for the complete chain. Vulkan currently
+synchronizes internally between recorded batches. No application-specific
+codec or framing knowledge is needed in the scheduler.
+
+The separate nvCOMP adapter uses four pooled allocations per arena:
+plain and encoded host/device buffers, a compact metadata mirror and
+device-only vendor scratch. Select workload-specific workspace sizes
+and query bounds on the selected CUDA context. No proprietary code
+is bundled. Compression uses fused upload/codec/status readback, then
+exact output DMA; trusted decoding also includes all output regions
+in the first chain. Independent arenas overlap through the runtime.
+The public input lease allows direct caller IO into pinned/shared memory.
+
 ## Development priorities
 
-1. Integrate the separate nvCOMP codec adapter using the runtime's pooled
-   arenas and exact range mappings. Evaluate codec/frame size independently,
-   preserve decoded identity, measure actual traffic, CPU and p95/p99 latency.
-   Keep the portable Vulkan decoder separate.
-2. Combine upload/compute/readback phases into native chains when algorithm
-   semantics allow, eliminating host fence round trips without losing lease
-   ownership. Measure against existing persistent native DMA experiments.
-3. Validate a second workload such as GPU hashing or geometry; test actual
-   ARM64 Linux hardware with capability-dependent UMA/discrete allocation.
-4. Add profiling and workload-specific admission policy outside the runtime.
-   Do not assume a speedup from synthetic copy benchmarks.
+1. Integrate the optional encode adapter into the sccache process-shared
+   CAS codec executor. Batch across blobs with bounded read-ahead and
+   deadline-aware admission; retain CPU for small/latency-sensitive work.
+   Preserve current decoded identity, wire framing and raw-frame bypass.
+2. Keep arbitrary received compressed data on a bounded CPU decoder.
+   Develop a portable bounded Vulkan Zstd decoder and validate malformed
+   input behavior, then compare actual GPU and CPU decoding latency.
+3. Improve Vulkan native chains and GPU-side dependency chaining where
+   justified; validate another workload such as hashing or geometry.
+   Test native ARM64 devices and topology-dependent memory allocation.
+4. Measure full application traffic, CPU and p95/p99 latency; add
+   telemetry and workload-specific policy outside the runtime.
 
-The original 256 KiB CAS framing is not a requirement. Codec or representation
-changes may be coordinated in sccache; the runtime API deliberately does not
-encode these choices.
+The original 256 KiB CAS framing is not a requirement, but the measured
+256 KiB encoder size and throughput are preferable to 64 KiB on the
+current verified corpus. The runtime does not encode framing choices.

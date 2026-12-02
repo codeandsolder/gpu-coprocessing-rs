@@ -108,18 +108,25 @@ cargo build --locked --release --features hardware --example native-smoke -Z uns
 - Reference backend in tests demonstrates the public backend contract without
   requiring hardware.
 
-The current scheduler overlaps independent upload, compute and readback
-operations. Access sets are conservative at allocation granularity; an
-application can pack many frame regions into a single batch. Dependent
-commands currently wait for the preceding host-observed fence; chaining
-stages directly on the GPU is a future optimization. `Limits.streams`
-controls the asynchronous slot count (one additional control slot);
-`Statistics.peak_in_flight` and `Capabilities.native_queues` expose
-observed overlap and native queue count. The first sccache codec adapter
-will charge all workspaces to the runtime budgets. No domain kernel or
-vendor codec is bundled. ARM64 Linux compile checks are part of CI;
-native ARM hardware testing remains necessary.
+The scheduler overlaps independent upload, compute and readback
+operations. Access sets are conservative at allocation granularity.
+`Device::submit_mapped_readback` consumes a host input lease, submits
+exact input DMA, native work and exact readback in one runtime command.
+CUDA chains all stages on the selected stream; Vulkan may synchronize
+internally between recorded batches. Dependent separate commands still
+wait for host-observed fences. `Limits.streams` controls asynchronous
+slots (one additional control slot); peak in-flight and native queue
+count are exposed in statistics/capabilities.
 
-See [execution-slot measurements](docs/experiments/20261202-execution-slots.md).
+The optional [nvCOMP Zstd adapter](crates/nvcomp/README.md) is a separate
+workspace crate, with pooled encode/decode-specific arenas and
+device-charged scratch. The adapter retains standard independent frames
+and leaves framing, trust policy and admission to its consumers.
+Trusted decoding is unsafe for arbitrary compressed input. No vendor
+binary or GPU SDK is required to build. ARM64 Linux compile checks are
+part of CI; native ARM hardware testing remains necessary.
+
+See [execution-slot measurements](docs/experiments/20261202-execution-slots.md)
+and [real CAS codec measurements](docs/experiments/20261202-nvcomp/README.md).
 
 See [architecture](docs/architecture.md).

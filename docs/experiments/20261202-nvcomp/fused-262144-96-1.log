@@ -1,0 +1,4 @@
+arenas=1 chunk=262144 frames=96 pinned=50338944 device=237417287
+verified encode: objects=431 frames=1137 stored_bytes=68619343
+verified decode: objects=431 frames=1137 stored_bytes=71332529
+peak_in_flight=1

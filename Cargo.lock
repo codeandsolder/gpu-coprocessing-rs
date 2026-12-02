@@ -26,6 +26,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu-coprocessing-nvcomp"
+version = "0.1.0"
+dependencies = [
+ "gpu-coprocessing",
+ "libloading 0.9.1",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
