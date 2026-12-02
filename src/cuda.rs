@@ -1014,6 +1014,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_query_intervals_are_rejected_before_driver_initialization() {
+        let short = Duration::from_micros(10);
+        let long = Duration::from_micros(100);
+        for (initial, maximum) in [(Duration::ZERO, short), (long, short)] {
+            assert!(matches!(
+                Cuda::open_with_completion(0, CompletionMode::Query { initial, maximum }),
+                Err(Error::Range)
+            ));
+        }
+    }
+
+    #[test]
     fn notification_survives_early_completion_and_slot_reuse() {
         let signal = Signal::default();
         signal.notify();
