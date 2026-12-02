@@ -152,6 +152,7 @@ impl Signal {
     fn notify(&self) {
         let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
         *ready = true;
+        drop(ready);
         self.changed.notify_one();
     }
 
