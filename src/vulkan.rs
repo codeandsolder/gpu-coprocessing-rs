@@ -2,11 +2,11 @@
 //! staging on discrete devices and caller-owned host allocations where the
 //! device supports `VK_EXT_external_memory_host`.
 use crate::{
-    Backend, Capabilities, Error, HostMemory, Memory, Placement, Result, Transfer,
+    Backend, Capabilities, Error, FenceWait, HostMemory, Memory, Placement, Result, Transfer,
     TransferDirection,
 };
 use ash::{Entry, vk};
-use std::{collections::HashMap, ffi::CStr, ptr::NonNull, sync::Arc};
+use std::{cell::Cell, collections::HashMap, ffi::CStr, ptr::NonNull, sync::Arc};
 
 fn driver(error: vk::Result) -> Error {
     Error::Driver(format!("Vulkan {error:?}"))
@@ -113,7 +113,7 @@ fn instance() -> Result<Arc<Instance>> {
         let entry = Entry::load().map_err(|_| Error::Unsupported)?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"gpu-coprocessing")
-            .api_version(vk::API_VERSION_1_1);
+            .api_version(vk::API_VERSION_1_2);
         let raw = entry
             .create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&app),
@@ -277,6 +277,7 @@ pub struct Allocation {
     staging: Option<RawBuffer>,
     bytes: usize,
     host: bool,
+    last: Cell<Option<Dependency>>,
 }
 
 impl Allocation {
@@ -305,16 +306,98 @@ impl Allocation {
     }
 }
 
-/// One ordered Vulkan compute queue and reusable command/fence state.
+#[derive(Clone, Copy)]
+struct Dependency {
+    semaphore: vk::Semaphore,
+    value: u64,
+}
+
+struct Slot {
+    owner: Arc<Native>,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    fence: vk::Fence,
+    timeline: vk::Semaphore,
+    value: u64,
+    pending: bool,
+}
+
+impl Slot {
+    fn new(owner: Arc<Native>, family: u32) -> Result<Self> {
+        let mut slot = Self {
+            owner,
+            pool: vk::CommandPool::null(),
+            command: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            timeline: vk::Semaphore::null(),
+            value: 0,
+            pending: false,
+        };
+        let device = &slot.owner.device;
+        // SAFETY: valid device and family; slot owns every created handle.
+        unsafe {
+            slot.pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .map_err(driver)?;
+            slot.command = *device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(slot.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(driver)?
+                .first()
+                .ok_or(Error::Unsupported)?;
+            slot.fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(driver)?;
+            let mut kind = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            slot.timeline = device
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
+                    None,
+                )
+                .map_err(driver)?;
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // SAFETY: the owning lane drains all work and joins waiters before
+        // dropping slots. Partial initialization has no submitted work.
+        unsafe {
+            if self.timeline != vk::Semaphore::null() {
+                self.owner.device.destroy_semaphore(self.timeline, None);
+            }
+            if self.fence != vk::Fence::null() {
+                self.owner.device.destroy_fence(self.fence, None);
+            }
+            if self.pool != vk::CommandPool::null() {
+                self.owner.device.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+/// Vulkan compute queue with independently fenced command buffer slots.
 pub struct Vulkan {
     owner: Arc<Native>,
     physical: vk::PhysicalDevice,
     memory: vk::PhysicalDeviceMemoryProperties,
-    queue: vk::Queue,
-    pool: vk::CommandPool,
-    command: vk::CommandBuffer,
-    fence: vk::Fence,
-    pending: bool,
+    queues: Vec<vk::Queue>,
+    family: u32,
+    slots: Vec<Slot>,
+    selected: usize,
     integrated: bool,
     host_import: Option<ash::ext::external_memory_host::Device>,
     import_alignment: usize,
@@ -325,7 +408,7 @@ impl Vulkan {
     ///
     /// # Errors
     /// Returns loader, capability and initialization failures.
-    pub fn open(ordinal: usize) -> Result<Self> {
+    pub fn open(ordinal: usize, streams: usize) -> Result<Self> {
         let instance = instance()?;
         // SAFETY: all handles are produced by the live instance and device;
         // initialization failures are cleaned by the owning RAII objects.
@@ -338,15 +421,39 @@ impl Vulkan {
                 .ok_or(Error::Range)?;
             let properties = instance.raw.get_physical_device_properties(physical);
             let integrated = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-            let family = instance
+            if properties.api_version < vk::API_VERSION_1_2 {
+                return Err(Error::Unsupported);
+            }
+            let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+            instance.raw.get_physical_device_features2(
+                physical,
+                &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline),
+            );
+            if timeline.timeline_semaphore == vk::FALSE {
+                return Err(Error::Unsupported);
+            }
+            let families = instance
                 .raw
-                .get_physical_device_queue_family_properties(physical)
+                .get_physical_device_queue_family_properties(physical);
+            let (family, properties) = families
                 .iter()
-                .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .enumerate()
+                .filter(|(_, q)| {
+                    q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                })
+                .max_by_key(|(_, q)| {
+                    (
+                        q.queue_count,
+                        !q.queue_flags.contains(vk::QueueFlags::GRAPHICS),
+                    )
+                })
                 .ok_or(Error::Unsupported)?;
             let family = u32::try_from(family).map_err(|_| Error::Range)?;
+            let count = usize::try_from(properties.queue_count)
+                .map_err(|_| Error::Range)?
+                .min(streams.checked_add(1).ok_or(Error::Range)?);
             let import_alignment = instance.host_import_alignment(physical)?;
-            let priority = [1.0];
+            let priority = vec![1.0; count];
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&priority)];
@@ -358,51 +465,31 @@ impl Vulkan {
                     physical,
                     &vk::DeviceCreateInfo::default()
                         .queue_create_infos(&queues)
-                        .enabled_extension_names(extensions),
+                        .enabled_extension_names(extensions)
+                        .push_next(&mut timeline),
                     None,
                 )
                 .map_err(driver)?;
-            let queue = device.get_device_queue(family, 0);
+            let queues = (0..u32::try_from(count).map_err(|_| Error::Range)?)
+                .map(|index| device.get_device_queue(family, index))
+                .collect();
             let host_import = (import_alignment != 0)
                 .then(|| ash::ext::external_memory_host::Device::new(&instance.raw, &device));
             let memory = instance.raw.get_physical_device_memory_properties(physical);
             let owner = Arc::new(Native { device, instance });
-            let mut this = Self {
+            let slot = Slot::new(Arc::clone(&owner), family)?;
+            Ok(Self {
                 owner,
                 physical,
                 memory,
-                queue,
-                pool: vk::CommandPool::null(),
-                command: vk::CommandBuffer::null(),
-                fence: vk::Fence::null(),
-                pending: false,
+                queues,
+                family,
+                slots: vec![slot],
+                selected: 0,
                 integrated,
                 host_import,
                 import_alignment,
-            };
-            let device = &this.owner.device;
-            this.pool = device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )
-                .map_err(driver)?;
-            this.command = *device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(this.pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(driver)?
-                .first()
-                .ok_or(Error::Unsupported)?;
-            this.fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(driver)?;
-            Ok(this)
+            })
         }
     }
 
@@ -438,24 +525,48 @@ impl Vulkan {
     /// establishes completion after the outer submission returns.
     ///
     /// # Safety
-    /// Record only valid commands referencing live resources from this device.
-    /// All resources must remain valid until completion; the callback must not
+    /// Include every accessed leased allocation in allocations. Record only
+    /// valid commands referencing live resources from this device. All resources
+    /// must remain valid until completion; the callback must not
     /// submit/reset/free the command buffer or panic.
     ///
     /// # Errors
     /// Returns record, submission and driver errors.
     pub unsafe fn record(
         &mut self,
+        allocations: &[&Allocation],
         commands: impl FnOnce(&ash::Device, vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
         // SAFETY: owning lane; ordered work must finish before reuse.
         unsafe { self.finish() }?;
         let d = &self.owner.device;
-        let cmd = self.command;
+        let queue = *self
+            .queues
+            .get(self.selected % self.queues.len())
+            .ok_or(Error::Range)?;
+        let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
+        let cmd = slot.command;
+        let next = slot.value.checked_add(1).ok_or(Error::Range)?;
+        let mut dependencies = HashMap::<vk::Semaphore, u64>::new();
+        for allocation in allocations {
+            if let Some(last) = allocation.last.get() {
+                dependencies
+                    .entry(last.semaphore)
+                    .and_modify(|value| *value = (*value).max(last.value))
+                    .or_insert(last.value);
+            }
+        }
+        let (wait_semaphores, wait_values): (Vec<_>, Vec<_>) = dependencies.into_iter().unzip();
+        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
+        let signals = [slot.timeline];
+        let signal_values = [next];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
         // SAFETY: owning lane, previous submission completed, valid command
         // pool and fence. Broad barriers cover host/transfer/compute accesses.
         unsafe {
-            d.reset_fences(&[self.fence]).map_err(driver)?;
+            d.reset_fences(&[slot.fence]).map_err(driver)?;
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(driver)?;
             d.begin_command_buffer(
@@ -465,11 +576,11 @@ impl Vulkan {
             )
             .map_err(driver)?;
             let before = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
             d.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::HOST,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &before,
@@ -492,12 +603,24 @@ impl Vulkan {
             d.end_command_buffer(cmd).map_err(driver)?;
             let buffers = [cmd];
             d.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&buffers)],
-                self.fence,
+                queue,
+                &[vk::SubmitInfo::default()
+                    .command_buffers(&buffers)
+                    .wait_semaphores(&wait_semaphores)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .signal_semaphores(&signals)
+                    .push_next(&mut timeline)],
+                slot.fence,
             )
             .map_err(driver)?;
-            self.pending = true;
+            slot.pending = true;
+            slot.value = next;
+            for allocation in allocations {
+                allocation.last.set(Some(Dependency {
+                    semaphore: slot.timeline,
+                    value: next,
+                }));
+            }
         }
         Ok(())
     }
@@ -536,6 +659,7 @@ unsafe impl Backend for Vulkan {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             backend: "vulkan",
+            native_queues: self.queues.len(),
             shared_host_memory: self.integrated,
             host_import: self.host_import.is_some(),
             import_alignment: self.import_alignment(),
@@ -594,12 +718,8 @@ unsafe impl Backend for Vulkan {
             staging,
             bytes,
             host,
+            last: Cell::new(None),
         };
-        // SAFETY: newly allocated buffer, no other accesses.
-        let result = unsafe { self.clear(&allocation) };
-        // SAFETY: owning lane; ordered work must finish before reuse.
-        unsafe { self.finish() }?;
-        result?;
         Ok((allocation, cost))
     }
 
@@ -651,6 +771,7 @@ unsafe impl Backend for Vulkan {
                 staging: None,
                 bytes,
                 host: true,
+                last: Cell::new(None),
             },
             Memory {
                 host: allocated,
@@ -669,7 +790,7 @@ unsafe impl Backend for Vulkan {
         }
         // SAFETY: valid buffer, transfer usage, padded length is a multiple of 4.
         unsafe {
-            self.record(|d, cmd| {
+            self.record(&[allocation], |d, cmd| {
                 d.cmd_fill_buffer(cmd, allocation.device.buffer, 0, vk::WHOLE_SIZE, 0);
                 Ok(())
             })
@@ -715,10 +836,14 @@ unsafe impl Backend for Vulkan {
         if copies.is_empty() {
             return Ok(());
         }
+        let allocations = regions
+            .iter()
+            .map(|region| region.allocation)
+            .collect::<Vec<_>>();
         // SAFETY: valid distinct host/device mirrors; independent in-bounds
         // copies, all recorded in one command buffer and fenced by the runtime.
         unsafe {
-            self.record(|device, command| {
+            self.record(&allocations, |device, command| {
                 for ((source, destination), regions) in &copies {
                     device.cmd_copy_buffer(command, *source, *destination, regions);
                 }
@@ -727,16 +852,77 @@ unsafe impl Backend for Vulkan {
         }
     }
 
+    fn configure_slots(&mut self, requested: usize) -> Result<usize> {
+        let total = requested.checked_add(1).ok_or(Error::Range)?;
+        while self.slots.len() < total {
+            self.slots
+                .push(Slot::new(Arc::clone(&self.owner), self.family)?);
+        }
+        Ok(self.slots.len() - 1)
+    }
+
+    unsafe fn select_slot(&mut self, index: usize) {
+        self.selected = index;
+    }
+
+    unsafe fn seal(&mut self) -> Result<Option<FenceWait>> {
+        let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
+        if !slot.pending {
+            return Ok(None);
+        }
+        // SAFETY: this is an owned, submitted fence. Query once to avoid
+        // waking another thread when the device has already completed.
+        if unsafe {
+            self.owner
+                .device
+                .get_fence_status(slot.fence)
+                .map_err(driver)?
+        } {
+            slot.pending = false;
+            return Ok(None);
+        }
+        let owner = Arc::clone(&slot.owner);
+        let fence = slot.fence;
+        // Scheduler will not reuse the slot until the fence waiter returns.
+        slot.pending = false;
+        Ok(Some(Box::new(move || {
+            // SAFETY: native owner and fence remain live and reserved by the
+            // runtime. vkWaitForFences can run concurrently with queue submits.
+            unsafe {
+                owner
+                    .device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(driver)
+            }
+        })))
+    }
+
+    unsafe fn drain(&mut self) -> Result<()> {
+        // SAFETY: the owning lane serializes all queue submissions.
+        // Vulkan explicitly permits destruction after device loss; other
+        // failures are not proof that pending accesses have completed.
+        match unsafe { self.owner.device.device_wait_idle() } {
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                for slot in &mut self.slots {
+                    slot.pending = false;
+                }
+                Ok(())
+            }
+            Err(error) => Err(driver(error)),
+        }
+    }
+
     unsafe fn finish(&mut self) -> Result<()> {
-        if self.pending {
-            // SAFETY: fence belongs to the submitted command on this lane.
+        let slot = self.slots.get_mut(self.selected).ok_or(Error::Range)?;
+        if slot.pending {
+            // SAFETY: selected slot belongs exclusively to this operation.
             unsafe {
                 self.owner
                     .device
-                    .wait_for_fences(&[self.fence], true, u64::MAX)
+                    .wait_for_fences(&[slot.fence], true, u64::MAX)
                     .map_err(driver)?;
             }
-            self.pending = false;
+            slot.pending = false;
         }
         Ok(())
     }
@@ -744,16 +930,7 @@ unsafe impl Backend for Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
-        // SAFETY: exclusive queue access; complete submitted work before
-        // destroying command state. Native owner retains logical device.
-        unsafe {
-            let _ = self.owner.device.device_wait_idle();
-            if self.fence != vk::Fence::null() {
-                self.owner.device.destroy_fence(self.fence, None);
-            }
-            if self.pool != vk::CommandPool::null() {
-                self.owner.device.destroy_command_pool(self.pool, None);
-            }
-        }
+        // SAFETY: no new work can be issued during teardown.
+        let _ = unsafe { self.drain() };
     }
 }

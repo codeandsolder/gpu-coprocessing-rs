@@ -33,7 +33,9 @@ impl<T> Shared<T> {
         };
         self.ready.notify_all();
         if let Some(waker) = waker {
-            waker.wake();
+            // An executor-provided waker can panic. Completion is already
+            // published; do not unwind a driver lane or a Sender destructor.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
         }
     }
 }

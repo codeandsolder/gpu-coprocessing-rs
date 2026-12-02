@@ -1,7 +1,7 @@
 //! Dynamically loaded CUDA driver backend. No CUDA SDK or driver is needed
 //! to compile the crate. All context and stream operations are lane-local.
 use crate::{
-    Backend, Capabilities, Error, HostMemory, Memory, Placement, Result, Transfer,
+    Backend, Capabilities, Error, FenceWait, HostMemory, Memory, Placement, Result, Transfer,
     TransferDirection,
 };
 use libloading::Library;
@@ -13,6 +13,7 @@ type Unary = unsafe extern "C" fn(Handle) -> Status;
 type DeviceFree = unsafe extern "C" fn(u64) -> Status;
 
 const EVENT_BLOCKING_NO_TIMING: u32 = 3;
+const CUDA_ERROR_NOT_READY: Status = 600;
 const STREAM_NON_BLOCKING: u32 = 1;
 const HOST_DEVICE_MAP: u32 = 2;
 const ATTR_INTEGRATED: i32 = 18;
@@ -57,6 +58,7 @@ struct Api {
     event_destroy: Unary,
     event_record: unsafe extern "C" fn(Handle, Handle) -> Status,
     event_sync: Unary,
+    event_query: Unary,
     alloc: unsafe extern "C" fn(*mut u64, usize) -> Status,
     free: DeviceFree,
     host_alloc: unsafe extern "C" fn(*mut Handle, usize, u32) -> Status,
@@ -106,6 +108,7 @@ impl Api {
                 event_destroy: symbol!("cuEventDestroy_v2"),
                 event_record: symbol!("cuEventRecord"),
                 event_sync: symbol!("cuEventSynchronize"),
+                event_query: symbol!("cuEventQuery"),
                 alloc: symbol!("cuMemAlloc_v2"),
                 free: symbol!("cuMemFree_v2"),
                 host_alloc: symbol!("cuMemHostAlloc"),
@@ -126,11 +129,81 @@ impl Api {
     }
 }
 
-/// CUDA device and its ordered native stream.
+struct Slot {
+    api: Arc<Api>,
+    stream: Handle,
+    event: Handle,
+}
+
+impl Slot {
+    fn new(api: Arc<Api>) -> Result<Self> {
+        let mut slot = Self {
+            api,
+            stream: std::ptr::null_mut(),
+            event: std::ptr::null_mut(),
+        };
+        // SAFETY: the owner has made the retained CUDA context current.
+        unsafe {
+            check((slot.api.stream_create)(
+                &raw mut slot.stream,
+                STREAM_NON_BLOCKING,
+            ))?;
+            check((slot.api.event_create)(
+                &raw mut slot.event,
+                EVENT_BLOCKING_NO_TIMING,
+            ))?;
+        }
+        Ok(slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // SAFETY: slots are destroyed on the owning lane after their waiters
+        // have been joined and the retained context is still current.
+        unsafe {
+            if !self.stream.is_null() {
+                let _ = (self.api.stream_sync)(self.stream);
+            }
+            if !self.event.is_null() {
+                let _ = (self.api.event_destroy)(self.event);
+            }
+            if !self.stream.is_null() {
+                let _ = (self.api.stream_destroy)(self.stream);
+            }
+        }
+    }
+}
+
+struct Fence {
+    api: Arc<Api>,
+    context: Handle,
+    event: Handle,
+}
+
+// SAFETY: the native CUDA driver supports waiting for an event on another
+// host thread with the owning context current. The scheduler retains the
+// context and exclusively reserves the event until the wait returns.
+unsafe impl Send for Fence {}
+
+impl Fence {
+    fn wait(self) -> Result<()> {
+        // SAFETY: retained context/event are live for the complete wait.
+        unsafe {
+            check((self.api.current)(self.context))?;
+            let result = check((self.api.event_sync)(self.event));
+            let reset = check((self.api.current)(std::ptr::null_mut()));
+            result.and(reset)
+        }
+    }
+}
+
+/// CUDA device with independently fenced nonblocking native streams.
 pub struct Cuda {
     api: Arc<Api>,
     device: i32,
     context: Handle,
+    slots: Vec<Slot>,
     stream: Handle,
     event: Handle,
     shared: bool,
@@ -263,25 +336,21 @@ impl Cuda {
             api,
             device,
             context,
+            slots: Vec::new(),
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
             shared: integrated != 0 && mapping != 0,
             host_import: host_import != 0,
             unified_addressing: unified_addressing != 0,
         };
-        // SAFETY: retained context is live; partial construction is cleaned
-        // by Drop even if stream/event initialization fails.
+        // SAFETY: retained context is live for this native lane.
         unsafe {
             check((this.api.current)(context))?;
-            check((this.api.stream_create)(
-                &raw mut this.stream,
-                STREAM_NON_BLOCKING,
-            ))?;
-            check((this.api.event_create)(
-                &raw mut this.event,
-                EVENT_BLOCKING_NO_TIMING,
-            ))?;
         }
+        let slot = Slot::new(Arc::clone(&this.api))?;
+        this.stream = slot.stream;
+        this.event = slot.event;
+        this.slots.push(slot);
         Ok(this)
     }
 
@@ -358,6 +427,7 @@ unsafe impl Backend for Cuda {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             backend: "cuda",
+            native_queues: self.slots.len(),
             shared_host_memory: self.shared,
             host_import: self.host_import,
             import_alignment: None,
@@ -387,19 +457,12 @@ unsafe impl Backend for Cuda {
                     if self.shared { HOST_DEVICE_MAP } else { 0 },
                 ))?;
                 let pointer = NonNull::new(raw.cast::<u8>()).ok_or(Error::Budget)?;
-                std::ptr::write_bytes(pointer.as_ptr(), 0, bytes);
                 Some(Host::Pinned(pointer))
             }
         } else {
             None
         };
-        let a = self.create(bytes, host)?;
-        // SAFETY: freshly created allocation, no previous access.
-        let result = unsafe { self.clear(&a) };
-        // SAFETY: owning lane; ordered work must finish before reuse.
-        unsafe { self.finish() }?;
-        result?;
-        Ok((a, cost))
+        Ok((self.create(bytes, host)?, cost))
     }
 
     unsafe fn import(
@@ -421,22 +484,7 @@ unsafe impl Backend for Cuda {
                 if self.shared { HOST_DEVICE_MAP } else { 0 },
             ))?;
         }
-        let a = self.create(bytes, Some(Host::Imported(memory)))?;
-        // SAFETY: imported storage is exclusively owned by this lane.
-        let result = unsafe {
-            self.transfer(
-                &[Transfer {
-                    allocation: &a,
-                    offset: 0,
-                    len: bytes,
-                }],
-                TransferDirection::Upload,
-            )
-        };
-        // SAFETY: owning lane; ordered work must finish before reuse.
-        unsafe { self.finish() }?;
-        result?;
-        Ok((a, cost))
+        Ok((self.create(bytes, Some(Host::Imported(memory)))?, cost))
     }
 
     unsafe fn clear(&mut self, a: &Allocation) -> Result<()> {
@@ -551,6 +599,53 @@ unsafe impl Backend for Cuda {
         Ok(())
     }
 
+    fn configure_slots(&mut self, requested: usize) -> Result<usize> {
+        let total = requested.checked_add(1).ok_or(Error::Range)?;
+        while self.slots.len() < total {
+            self.slots.push(Slot::new(Arc::clone(&self.api))?);
+        }
+        Ok(self.slots.len() - 1)
+    }
+
+    unsafe fn select_slot(&mut self, index: usize) {
+        // The runtime's validated slot index is the only caller.
+        let slot = &self.slots[index];
+        self.stream = slot.stream;
+        self.event = slot.event;
+    }
+
+    unsafe fn seal(&mut self) -> Result<Option<FenceWait>> {
+        // SAFETY: selected slot exclusively owns a live stream and event.
+        unsafe {
+            check((self.api.event_record)(self.event, self.stream))?;
+            match (self.api.event_query)(self.event) {
+                0 => return Ok(None),
+                CUDA_ERROR_NOT_READY => {}
+                status => check(status)?,
+            }
+        }
+        let fence = Fence {
+            api: Arc::clone(&self.api),
+            context: self.context,
+            event: self.event,
+        };
+        Ok(Some(Box::new(move || fence.wait())))
+    }
+
+    unsafe fn drain(&mut self) -> Result<()> {
+        // SAFETY: the owner exclusively submits to these retained streams.
+        // Do not infer completion from an arbitrary driver failure.
+        let mut result = Ok(());
+        for slot in &self.slots {
+            // SAFETY: live stream, current retained context.
+            let status = unsafe { (self.api.stream_sync)(slot.stream) };
+            if let Err(error) = check(status) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
     unsafe fn finish(&mut self) -> Result<()> {
         // SAFETY: event and stream belong to the current context. Blocking
         // event synchronization sleeps rather than polling the device.
@@ -567,19 +662,12 @@ unsafe impl Backend for Cuda {
 
 impl Drop for Cuda {
     fn drop(&mut self) {
-        // SAFETY: only this lane uses the retained primary context/stream.
+        // All slot/event owners must be destroyed before context release.
+        self.slots.clear();
+        // SAFETY: the retained primary context belongs to this lane.
         unsafe {
-            if !self.stream.is_null() {
-                (self.api.stream_sync)(self.stream);
-            }
-            if !self.event.is_null() {
-                (self.api.event_destroy)(self.event);
-            }
-            if !self.stream.is_null() {
-                (self.api.stream_destroy)(self.stream);
-            }
-            (self.api.current)(std::ptr::null_mut());
-            (self.api.release)(self.device);
+            let _ = (self.api.current)(std::ptr::null_mut());
+            let _ = (self.api.release)(self.device);
         }
     }
 }

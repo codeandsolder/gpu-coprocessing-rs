@@ -6,9 +6,13 @@ language, compression library, rendering API or numerical framework.
 ## Design
 
 - A backend factory opens a selected native device on its dedicated thread.
-  The native state need not be Send. Cloned devices share one ordered lane.
-- A buffer lease owns an allocation; queued work retains its leases until
-  completion even if the caller drops the completion future.
+  The native state need not be Send. Cloned devices share one submission
+  owner, bounded memory pool and independently fenced execution slots.
+  Disjoint allocation sets can overlap. Conflicting sets preserve submission
+  order; allocation, trim, statistics and shutdown are ordered barriers.
+- A buffer lease owns an allocation; a queued or in-flight access set
+  prevents reclamation until its fence completes, even if all caller
+  handles and the completion future have been dropped.
 - Separate host/device allocation budgets include idle pooled allocations.
   Matching allocations are cleared and reused; idle allocations are evicted
   to make room. Queue admission is bounded and returns Busy.
@@ -27,9 +31,15 @@ language, compression library, rendering API or numerical framework.
   The runtime waits for completion before releasing leases even on a native
   operation error. Independent GPU work can remain resident across submissions.
 - Completion is a Future and has a sleeping wait() for synchronous callers.
-  Dropping a completion detaches observation, not execution.
+  Fixed per-slot fence waiters sleep without blocking submission; already
+  completed work retires immediately. Dropping a completion detaches
+  observation, not execution.
 - Explicit shutdown rejects live leases and joins the native thread. Normal
   last-handle drop also joins when called outside the owning lane.
+  If a failing driver cannot confirm quiescence, the runtime closes and
+  retains its bounded native resources rather than freeing possibly
+  DMA-accessed memory. A shutdown error in this case requires process
+  restart before reopening the device.
 
 ## Example
 
@@ -41,8 +51,9 @@ fn main() -> gpu_coprocessing::Result<()> {
         Limits {
             memory: Memory { host: 64 << 20, device: 256 << 20 },
             pending: 64,
+            streams: 3,
         },
-        || Cuda::open(0),
+        |_| Cuda::open(0),
     )?;
     let buffer = gpu.allocate(1 << 20, Placement::HostDevice)?.wait()?;
     gpu.write(&buffer, |bytes| {
@@ -60,43 +71,55 @@ fn main() -> gpu_coprocessing::Result<()> {
 }
 ```
 
-All operations that touch the driver run on the native lane. Host callbacks
-must not synchronously reenter that lane. No driver is necessary for generic
+Driver state changes and submissions run on the native lane; fixed waiter
+threads only wait on reserved fences. Host callbacks must not synchronously
+reenter the submission lane. No driver is necessary for generic
 conformance tests. Enable backend features independently:
 
 ```sh
 cargo test --locked --all-features
 # Compile through the managed toolchain, export the native smoke executable,
 # then run it outside the build sandbox on appropriate hardware.
-cargo build --locked --features hardware --example native-smoke -Z unstable-options --artifact-dir .scratch/bin
-.scratch/bin/native-smoke cuda
-.scratch/bin/native-smoke vulkan
-.scratch/bin/native-smoke vulkan-discrete
+cargo build --locked --release --features hardware --example native-smoke -Z unstable-options --artifact-dir .scratch/bin
+.scratch/bin/native-smoke cuda 3
+.scratch/bin/native-smoke vulkan 3
+.scratch/bin/native-smoke vulkan-discrete 3
+# Compare against one asynchronous slot.
+.scratch/bin/native-smoke cuda 1
 ```
 
 ## Current backend coverage
 
-- CUDA: dynamically load Linux CUDA driver ABI; primary context, private
-  nonblocking stream and blocking event. Discrete allocations use pinned
+- CUDA: dynamically load Linux CUDA driver ABI; one primary context, private
+  nonblocking streams and blocking events. Discrete allocations use pinned
   mirrors and exact asynchronous DMA, using the versioned CUDA batch-copy
   API when available with unified addressing; integrated devices with host
   mapping use shared memory. Caller-owned registration is queried as a
   capability.
-- Vulkan: dynamically load Vulkan 1.1; compute queue, reusable command and
-  fence, coherent mapped memory on integrated hardware, explicit transfer
-  staging on discrete hardware, optional external host-memory import.
-  Exact ranges of the same host/device pair are grouped into a single
-  multi-region copy, with one recorded command batch.
+- Vulkan: dynamically load Vulkan 1.2 with timeline semaphores. Choose the
+  compute family with the largest queue count and request up to the configured
+  slot count plus the control queue. Every slot has a reusable command pool,
+  command buffer, fence and timeline. Allocation dependencies establish
+  cross-queue memory visibility. Coherent mapped memory on integrated GPUs,
+  explicit staging on discrete GPUs, optional external host-memory import.
+  Exact ranges of a host/device pair are grouped into one multi-region copy.
+  Native callbacks call `gpu.record(buffers, ...)` with the complete leased
+  access set.
 - Reference backend in tests demonstrates the public backend contract without
   requiring hardware.
 
-The current execution implementation has one ordered lane and one completion
-per operation. Host IO leases and exact-range transfers are batched, but it
-is not yet a multi-stream scheduler. The sccache consumer
-will need measured multi-frame batching/overlap, and codec workspaces must be
-charged to a budget rather than allocated outside the runtime. No domain
-kernel or vendor codec is bundled. ARM64 Linux is an intended target; backend
-capabilities, import alignment and driver availability are queried, not
-assumed from CPU architecture. Hardware testing on ARM is still required.
+The current scheduler overlaps independent upload, compute and readback
+operations. Access sets are conservative at allocation granularity; an
+application can pack many frame regions into a single batch. Dependent
+commands currently wait for the preceding host-observed fence; chaining
+stages directly on the GPU is a future optimization. `Limits.streams`
+controls the asynchronous slot count (one additional control slot);
+`Statistics.peak_in_flight` and `Capabilities.native_queues` expose
+observed overlap and native queue count. The first sccache codec adapter
+will charge all workspaces to the runtime budgets. No domain kernel or
+vendor codec is bundled. ARM64 Linux compile checks are part of CI;
+native ARM hardware testing remains necessary.
+
+See [execution-slot measurements](docs/experiments/20261202-execution-slots.md).
 
 See [architecture](docs/architecture.md).
