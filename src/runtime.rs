@@ -411,6 +411,74 @@ impl<B: Backend> State<B> {
         unsafe { self.backend.transfer(&native, direction) }
     }
 
+    fn map_regions(&mut self, regions: Vec<Region<B>>, access: HostAccess) -> Result<HostBatch<B>> {
+        let mut bases = HashMap::new();
+        for region in &regions {
+            let id = region.buffer.0.id;
+            if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(id) {
+                let entry = self.active.get(&id).ok_or(Error::Closed)?;
+                if entry.mapped {
+                    return Err(Error::Busy);
+                }
+                // SAFETY: the lane owns this allocation. The raw pointer
+                // is not dereferenced or exposed until its fence completes.
+                let pointer = unsafe { self.backend.host_pointer(&entry.allocation) }?;
+                slot.insert(pointer);
+            }
+        }
+        if access.downloads() {
+            self.transfer_regions(&regions, TransferDirection::Download)?;
+        }
+        let pointers = regions
+            .iter()
+            .map(|region| {
+                let base = bases.get(&region.buffer.0.id).ok_or(Error::Closed)?;
+                // SAFETY: the range was checked on construction and the base
+                // points to the entire stable initialized allocation.
+                let address = unsafe { NonNull::new_unchecked(base.as_ptr().add(region.offset)) };
+                Ok(Pointer {
+                    address,
+                    len: region.len,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for id in bases.keys() {
+            if let Some(entry) = self.active.get_mut(id) {
+                entry.mapped = true;
+            }
+        }
+        Ok(HostBatch(Some(Mapping {
+            regions,
+            pointers,
+            access,
+        })))
+    }
+
+    fn upload_mapping(&mut self, mapping: Mapping<B>) -> Result<()> {
+        let Mapping {
+            regions,
+            pointers,
+            access,
+        } = mapping;
+        drop(pointers);
+        let result = if access.uploads() {
+            self.transfer_regions(&regions, TransferDirection::Upload)
+        } else {
+            Ok(())
+        };
+        // Same selected native queue owns the uploaded data until its
+        // fence retires. There is no host mapping after this point.
+        for region in &regions {
+            if let Some(entry) = self.active.get_mut(&region.buffer.0.id) {
+                entry.mapped = false;
+            }
+        }
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
     fn acquire(&mut self, bytes: usize, placement: Placement) -> Result<u64> {
         if bytes == 0 {
             return Err(Error::Range);
@@ -468,7 +536,7 @@ impl<B: Backend> State<B> {
 struct Inner<B: Backend> {
     tx: mpsc::Sender<Message<B>>,
     pending: Arc<AtomicUsize>,
-    max_pending: usize,
+    limits: Limits,
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
     worker_id: thread::ThreadId,
 }
@@ -637,10 +705,16 @@ impl<B: Backend> Device<B> {
         Ok(Self(Arc::new(Inner {
             tx,
             pending: Arc::new(AtomicUsize::new(0)),
-            max_pending: limits.pending,
+            limits,
             worker: Mutex::new(Some(worker)),
             worker_id,
         })))
+    }
+
+    /// Immutable configured admission and memory limits.
+    #[must_use = "Use configured limits before planning a native workload"]
+    pub fn limits(&self) -> Limits {
+        self.0.limits
     }
 
     /// Drain the lane and destroy the native device before returning.
@@ -688,7 +762,7 @@ impl<B: Backend> Device<B> {
         self.0
             .pending
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.0.max_pending).then(|| n + 1)
+                (n < self.0.limits.pending).then(|| n + 1)
             })
             .map_err(|_| Error::Busy)?;
         Ok(Admission(Arc::clone(&self.0.pending)))
@@ -926,18 +1000,7 @@ impl<B: Backend> Device<B> {
         )
     }
 
-    /// Acquire exclusive host access to disjoint regions, in request order.
-    /// Mapping locks the entire involved allocation against native access;
-    /// unrelated buffers remain available. Download and upload are batched.
-    ///
-    /// # Errors
-    /// Returns admission, foreign-buffer, overlap or backend errors. Busy
-    /// also means one of the requested allocations is already mapped.
-    pub fn map(
-        &self,
-        regions: &[Region<B>],
-        access: HostAccess,
-    ) -> Result<Completion<HostBatch<B>>> {
+    fn check_regions(&self, regions: &[Region<B>]) -> Result<Vec<u64>> {
         if regions.is_empty() {
             return Err(Error::Range);
         }
@@ -960,50 +1023,26 @@ impl<B: Backend> Device<B> {
         {
             return Err(Error::Range);
         }
-        let ids = intervals.iter().map(|(id, _, _)| *id).collect();
+        let mut ids = intervals.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Acquire exclusive host access to disjoint regions, in request order.
+    /// Mapping locks the entire involved allocation against native access;
+    /// unrelated buffers remain available. Download and upload are batched.
+    ///
+    /// # Errors
+    /// Returns admission, foreign-buffer, overlap or backend errors. Busy
+    /// also means one of the requested allocations is already mapped.
+    pub fn map(
+        &self,
+        regions: &[Region<B>],
+        access: HostAccess,
+    ) -> Result<Completion<HostBatch<B>>> {
+        let ids = self.check_regions(regions)?;
         let regions = regions.to_vec();
-        let work = move |state: &mut State<B>| {
-            let mut bases = HashMap::new();
-            for region in &regions {
-                let id = region.buffer.0.id;
-                if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(id) {
-                    let entry = state.active.get(&id).ok_or(Error::Closed)?;
-                    if entry.mapped {
-                        return Err(Error::Busy);
-                    }
-                    // SAFETY: the lane has exclusive access and no pending work.
-                    let pointer = unsafe { state.backend.host_pointer(&entry.allocation) }?;
-                    slot.insert(pointer);
-                }
-            }
-            if access.downloads() {
-                state.transfer_regions(&regions, TransferDirection::Download)?;
-            }
-            let pointers = regions
-                .iter()
-                .map(|region| {
-                    let base = bases.get(&region.buffer.0.id).ok_or(Error::Closed)?;
-                    // SAFETY: the range was checked on construction and the base
-                    // points to the entire stable initialized allocation.
-                    let address =
-                        unsafe { NonNull::new_unchecked(base.as_ptr().add(region.offset)) };
-                    Ok(Pointer {
-                        address,
-                        len: region.len,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for id in bases.keys() {
-                if let Some(entry) = state.active.get_mut(id) {
-                    entry.mapped = true;
-                }
-            }
-            Ok(HostBatch(Some(Mapping {
-                regions,
-                pointers,
-                access,
-            })))
-        };
+        let work = move |state: &mut State<B>| state.map_regions(regions, access);
         if access.downloads() {
             self.enqueue_native(ids, work, |_, mapping| Ok(mapping))
         } else {
@@ -1052,6 +1091,77 @@ impl<B: Backend> Device<B> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 operation(&mut state.backend, &allocations)
+            },
+            |_, value| Ok(value),
+        )
+    }
+
+    /// Consume an exclusive host mapping, submit native work and return
+    /// exact readback regions, all under one runtime completion.
+    /// Backends may synchronize internally when recording a native chain.
+    ///
+    /// The caller can fill pinned/shared input off-lane, then submit upload,
+    /// native work and known-length output DMA together. Readback is exposed
+    /// only after the selected slot establishes completion. Additional
+    /// allocations (including device-only workspace) participate in the
+    /// same dependency set. This is useful for codecs and other staged GPU
+    /// workloads without host fence round trips between stages.
+    ///
+    /// # Safety
+    /// The native operation must obey the same contract as `submit`:
+    /// only the explicitly leased buffers, checked bounds and selected
+    /// native queue may be used. The complete native access set must be
+    /// passed in buffers. It must not panic, reenter the lane or retain
+    /// handles past completion. External resources must remain live.
+    ///
+    /// # Errors
+    /// Returns foreign-buffer, region, admission, mapping, native operation
+    /// or completion errors. Consumed input ownership is always returned
+    /// to the runtime, including on failure or cancellation.
+    pub unsafe fn submit_mapped_readback<T: Send + 'static>(
+        &self,
+        mut input: HostBatch<B>,
+        buffers: &[Buffer<B>],
+        readback: &[Region<B>],
+        operation: impl FnOnce(&mut B, &[&B::Allocation]) -> Result<T> + Send + 'static,
+    ) -> Result<Completion<(T, HostBatch<B>)>> {
+        let input_ids = self.check_regions(&input.0.as_ref().ok_or(Error::Closed)?.regions)?;
+        let mut ids = self.check_regions(readback)?;
+        for buffer in buffers {
+            self.check(buffer)?;
+            ids.push(buffer.0.id);
+        }
+        ids.extend(input_ids.iter().copied());
+        ids.sort_unstable();
+        ids.dedup();
+        let checked = ids.clone();
+        let leases = buffers.to_vec();
+        let readback = readback.to_vec();
+        self.enqueue_native(
+            ids,
+            move |state| {
+                // Validate every access before consuming the mapping. If any
+                // unrelated allocation is mapped, the input's Drop path releases it.
+                for id in checked {
+                    let entry = state.active.get(&id).ok_or(Error::Closed)?;
+                    if entry.mapped != input_ids.binary_search(&id).is_ok() {
+                        return Err(Error::Busy);
+                    }
+                }
+                state.upload_mapping(input.0.take().ok_or(Error::Closed)?)?;
+                let allocations = leases
+                    .iter()
+                    .map(|lease| {
+                        state
+                            .active
+                            .get(&lease.0.id)
+                            .map(|entry| &entry.allocation)
+                            .ok_or(Error::Closed)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let value = operation(&mut state.backend, &allocations)?;
+                let mapping = state.map_regions(readback, HostAccess::Read)?;
+                Ok((value, mapping))
             },
             |_, value| Ok(value),
         )

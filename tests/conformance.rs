@@ -521,3 +521,88 @@ fn shutdown_quarantines_an_owner_when_driver_cannot_confirm_quiescence() -> Resu
     assert!(!destroyed.load(Ordering::Acquire));
     Ok(())
 }
+
+#[test]
+fn fused_mapping_native_readback_is_one_owned_chain() -> Result<()> {
+    use gpu_coprocessing::{HostAccess, Region};
+    use std::time::Duration;
+    let device = device(128, 8)?;
+    let source = device.allocate(32, Placement::HostDevice)?.wait()?;
+    let target = device.allocate(32, Placement::HostDevice)?.wait()?;
+    let mut input = device
+        .map(&[Region::new(&source, 3, 5)?], HostAccess::Overwrite)?
+        .wait()?;
+    input.bytes_mut(0)?.fill(17);
+    let (release, gate) = mpsc::channel();
+    let (issued, seen) = mpsc::channel();
+    // SAFETY: both distinct reference allocations are leased, the copy
+    // uses exactly five bytes in bounds, and the fence is test-controlled.
+    let pending = unsafe {
+        device.submit_mapped_readback(
+            input,
+            &[source.clone(), target.clone()],
+            &[Region::new(&target, 7, 5)?],
+            move |backend, buffers| {
+                let [source, target] = buffers else {
+                    return Err(Error::Range);
+                };
+                std::ptr::copy_nonoverlapping(source.as_ptr().add(3), target.as_ptr().add(7), 5);
+                backend.fence = Some(gate);
+                issued.send(()).map_err(|_| Error::Closed)
+            },
+        )
+    }?;
+    seen.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| Error::Closed)?;
+    // A dependent read cannot complete before the native chain. After
+    // readback is exposed its mapping owns target until explicitly released.
+    let dependent = device.read(&target, |_| Ok(()))?;
+    release.send(Ok(())).map_err(|_| Error::Closed)?;
+    let ((), result) = pending.wait()?;
+    assert_eq!(result.bytes(0)?, &[17; 5]);
+    assert_eq!(dependent.wait(), Err(Error::Busy));
+    result.release()?.wait()?;
+    assert_eq!(
+        device.read(&target, |bytes| Ok(bytes.to_vec()))?.wait()?,
+        [vec![0; 7], vec![17; 5], vec![0; 20]].concat()
+    );
+    drop(source);
+    drop(target);
+    device.shutdown()
+}
+
+#[test]
+fn rejected_fused_submission_returns_input_ownership() -> Result<()> {
+    use gpu_coprocessing::{HostAccess, Region};
+    let device = device(128, 8)?;
+    let source = device.allocate(32, Placement::HostDevice)?.wait()?;
+    let target = device.allocate(32, Placement::HostDevice)?.wait()?;
+    let mut input = device
+        .map(&[Region::whole(&source)], HostAccess::Overwrite)?
+        .wait()?;
+    input.bytes_mut(0)?.fill(42);
+    let target_map = device
+        .map(&[Region::whole(&target)], HostAccess::Read)?
+        .wait()?;
+    // SAFETY: command never executes because the target is host-mapped.
+    let result = unsafe {
+        device.submit_mapped_readback(
+            input,
+            &[source.clone(), target.clone()],
+            &[Region::whole(&target)],
+            |_, _| Ok(()),
+        )
+    }?
+    .wait();
+    assert!(matches!(result, Err(Error::Busy)));
+    target_map.release()?.wait()?;
+    assert_eq!(
+        device
+            .read(&source, |bytes| Ok(bytes.iter().all(|&b| b == 42)))?
+            .wait(),
+        Ok(true)
+    );
+    drop(source);
+    drop(target);
+    device.shutdown()
+}

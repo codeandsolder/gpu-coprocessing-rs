@@ -1,0 +1,15 @@
+[package]
+name = "gpu-coprocessing-nvcomp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Bounded nvCOMP Zstandard adapter for gpu-coprocessing"
+repository = "https://github.com/codeandsolder/gpu-coprocessing-rs"
+
+[dependencies]
+gpu-coprocessing = { path = "../..", features = ["cuda"] }
+libloading = "0.9.1"
+
+[package.metadata.rust-skills2]
+allow-test-panics = true
+allow-test-panics-reason = "Assertions in geometry and descriptor tests"

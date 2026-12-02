@@ -53,6 +53,7 @@ fn cuda_native_memory_and_import(streams: usize) -> Result<()> {
     let imported = device.import(host)?.wait()?;
     check_fill(&device, &imported, 91)?;
     drop(imported);
+    check_fused(&device, cuda_copy)?;
     check_pipeline(&device, cuda_copy)?;
     drop(buffer);
     device.shutdown()
@@ -122,6 +123,7 @@ fn vulkan_native_memory_and_import(prefer_integrated: bool, streams: usize) -> R
         .wait()?;
         check_fill(&device, &imported, 0x67)?;
     }
+    check_fused(&device, vulkan_copy)?;
     check_pipeline(&device, vulkan_copy)?;
     drop(buffer);
     device.shutdown()
@@ -249,6 +251,32 @@ unsafe fn vulkan_copy(
             Ok(())
         })
     }
+}
+
+fn check_fused<B: gpu_coprocessing::Backend>(
+    device: &Device<B>,
+    copy: NativeCopy<B>,
+) -> Result<()> {
+    let source = device.allocate(1 << 20, Placement::HostDevice)?.wait()?;
+    let target = device.allocate(1 << 20, Placement::HostDevice)?.wait()?;
+    let mut input = device
+        .map(&[Region::whole(&source)], HostAccess::Overwrite)?
+        .wait()?;
+    input.bytes_mut(0)?.fill(87);
+    // SAFETY: native copy accesses only the two explicitly leased buffers.
+    let ((), readback) = unsafe {
+        device.submit_mapped_readback(
+            input,
+            &[source, target.clone()],
+            &[Region::new(&target, 7, 1003)?],
+            move |gpu, buffers| copy(gpu, buffers),
+        )
+    }?
+    .wait()?;
+    if !readback.bytes(0)?.iter().all(|&b| b == 87) {
+        return Err(Error::Driver("fused native readback mismatch".into()));
+    }
+    readback.release()?.wait()
 }
 
 fn check_pipeline<B: gpu_coprocessing::Backend>(
