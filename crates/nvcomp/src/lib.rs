@@ -436,13 +436,13 @@ pub struct Input<'a> {
 impl<'a> Input<'a> {
     /// Number of exact input regions.
     #[must_use = "Use the input count to iterate over frames"]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.plan.frames.len()
     }
 
     /// Whether this input lease is empty.
     #[must_use = "Use the empty-input check"]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -594,7 +594,7 @@ fn pointer(allocation: &Allocation, offset: usize) -> Result<*mut std::ffi::c_vo
 fn fill_descriptors(
     bytes: &mut [u8],
     layout: Descriptors,
-    plan: &Plan,
+    layout_plan: &Plan,
     plain: &Allocation,
     encoded: &Allocation,
 ) -> Result<()> {
@@ -603,13 +603,13 @@ fn fill_descriptors(
         .get_mut(layout.statuses..layout.bytes)
         .ok_or(Error::Range)?
         .fill(0xff);
-    for (index, frame) in plan.frames.iter().enumerate() {
+    for (index, frame) in layout_plan.frames.iter().enumerate() {
         let at = index * 8;
-        Descriptors::write_word(bytes, at, address(plain, plan.plain[index].start)?)?;
+        Descriptors::write_word(bytes, at, address(plain, layout_plan.plain[index].start)?)?;
         Descriptors::write_word(
             bytes,
             layout.encoded_ptrs + at,
-            address(encoded, plan.encoded[index].start)?,
+            address(encoded, layout_plan.encoded[index].start)?,
         )?;
         Descriptors::write_word(
             bytes,
@@ -632,12 +632,12 @@ fn submit(
     geometry: Geometry,
     layout: Descriptors,
     direction: Direction,
-    plan: &Plan,
+    layout_plan: &Plan,
 ) -> Result<()> {
     let [plain, encoded, metadata, scratch] = buffers else {
         return Err(Error::Range);
     };
-    if layout.bytes > metadata.len() || layout.count != plan.frames.len() {
+    if layout.bytes > metadata.len() || layout.count != layout_plan.frames.len() {
         return Err(Error::Range);
     }
     // SAFETY: the native callback exclusively owns metadata, all previous
@@ -647,7 +647,7 @@ fn submit(
         let host = cuda.host_pointer(metadata)?;
         std::slice::from_raw_parts_mut(host.as_ptr(), layout.bytes)
     };
-    fill_descriptors(bytes, layout, plan, plain, encoded)?;
+    fill_descriptors(bytes, layout, layout_plan, plain, encoded)?;
     // SAFETY: exact valid metadata range; ordered on the selected CUDA
     // stream before the vendor kernel, and all arenas remain reserved.
     unsafe {
