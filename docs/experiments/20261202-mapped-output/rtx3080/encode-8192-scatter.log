@@ -1,0 +1,3 @@
+arenas=1 chunk=8192 frames=3072 output=Scatter pinned=50515968 device=259177543
+verified encode: objects=31 frames=2766 stored_bytes=8816187
+peak_in_flight=1

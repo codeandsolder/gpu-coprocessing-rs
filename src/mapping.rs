@@ -6,6 +6,10 @@ use std::ptr::NonNull;
 pub enum HostAccess {
     /// Download the latest bytes; read-only host access.
     Read,
+    /// Read the initialized host storage as-is, without a device download.
+    /// The caller is responsible for making its contents current (for example
+    /// via an ordered native operation writing directly to mapped host memory).
+    ReadHost,
     /// Download the latest bytes and upload modifications on release.
     ReadWrite,
     /// Skip download. The caller must replace the entire requested region.
@@ -14,11 +18,11 @@ pub enum HostAccess {
 
 impl HostAccess {
     pub(crate) const fn downloads(self) -> bool {
-        !matches!(self, Self::Overwrite)
+        matches!(self, Self::Read | Self::ReadWrite)
     }
 
     pub(crate) const fn uploads(self) -> bool {
-        !matches!(self, Self::Read)
+        matches!(self, Self::ReadWrite | Self::Overwrite)
     }
 }
 
@@ -124,7 +128,7 @@ impl<B: Backend> HostBatch<B> {
     }
 
     /// Borrow the requested region for host reads.
-    /// Overwrite mappings contain initialized but potentially stale bytes.
+    /// `Overwrite` and `ReadHost` mappings contain initialized but potentially stale bytes.
     ///
     /// # Errors
     /// Returns Range for an invalid region index.

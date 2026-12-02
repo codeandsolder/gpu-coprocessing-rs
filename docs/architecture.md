@@ -90,6 +90,11 @@ validates the complete allocation access set, uploads the exact host
 regions, executes the native operation and schedules exact readback
 regions under one runtime completion. Input ownership is returned even
 on rejection; the output lease becomes visible only after completion.
+Read-only `HostAccess::ReadHost` can skip automatic downloads when native
+work explicitly populates initialized host storage and establishes host
+visibility. The CUDA backend exposes a checked mapped-host device address
+for host-accessible allocations; it is distinct from the device mirror
+on discrete GPUs. Both addresses share the same allocation lease.
 CUDA uses the same stream for the complete chain. Vulkan accumulates
 stages in a single native command buffer with device memory barriers
 and merges timeline dependencies before one final queue submission. No application-specific
@@ -107,7 +112,10 @@ packed too. These ranges use contiguous DMA plus bounded metadata.
 Encode retains bounded output slots and exact scatter DMA; GPU
 compaction is a separately measured policy choice and reuses the consumed
 plain input allocation, enlarged only for the checked worst-case extent.
-Encode-only compact arenas have no encoded host mirror. Independent arenas
+Encode-only compact arenas have no encoded host mirror. Mapped output
+compacts directly into the plain pinned host mirror, reads only metadata
+via DMA, and returns both under the same fence. The consumer selects
+scatter, compact DMA, or mapped stores using workload/device evidence. Independent arenas
 overlap through the runtime. Both encode and trusted decode expose
 input leases for direct caller IO into pinned/shared memory.
 

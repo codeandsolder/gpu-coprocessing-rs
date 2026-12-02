@@ -23,7 +23,7 @@ pub fn workspace(count: usize) -> Result<usize> {
 pub unsafe fn submit(
     cuda: &mut Cuda,
     encoded: &Allocation,
-    packed: &Allocation,
+    packed: (&Allocation, u64),
     metadata: &Allocation,
     scratch: &Allocation,
     geometry: Geometry,
@@ -37,7 +37,8 @@ pub unsafe fn submit(
         .checked_mul(geometry.encoded_stride)
         .ok_or(Error::Range)?;
     if extent > encoded.len()
-        || extent > packed.len()
+        || extent > packed.0.len()
+        || !packed.1.is_multiple_of(ALIGNMENT as u64)
         || layout.bytes > metadata.len()
         || workspace(layout.count)? > scratch.len()
         || !geometry.encoded_stride.is_multiple_of(ALIGNMENT)
@@ -49,7 +50,7 @@ pub unsafe fn submit(
     let statuses = address(metadata, layout.statuses)?;
     let offsets = scratch.address();
     let input = encoded.address();
-    let output = packed.address();
+    let output = packed.1;
     // CUDA copies kernel parameter values during submission. All addresses
     // are exact device pointers, and all scalar arguments are 64-bit words.
     let mut prefix = [

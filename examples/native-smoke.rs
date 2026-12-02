@@ -270,6 +270,7 @@ fn check_vulkan_chain(device: &Device<gpu_coprocessing::vulkan::Vulkan>) -> Resu
             input,
             &[source, intermediate, target.clone()],
             &[Region::whole(&target)],
+            HostAccess::Read,
             |gpu, buffers| {
                 let [source, intermediate, target] = buffers else {
                     return Err(Error::Range);
@@ -302,6 +303,7 @@ fn check_fused<B: gpu_coprocessing::Backend>(
             input,
             &[source, target.clone()],
             &[Region::new(&target, 7, 1003)?],
+            HostAccess::Read,
             move |gpu, buffers| copy(gpu, buffers),
         )
     }?

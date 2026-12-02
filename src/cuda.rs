@@ -359,6 +359,22 @@ pub struct Launch {
     pub shared_bytes: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostMapping {
+    Unavailable,
+    Discrete,
+    Shared,
+}
+
+impl HostMapping {
+    const fn flags(self) -> u32 {
+        match self {
+            Self::Unavailable => 0,
+            Self::Discrete | Self::Shared => HOST_DEVICE_MAP,
+        }
+    }
+}
+
 /// CUDA device with independently fenced nonblocking native streams.
 pub struct Cuda {
     api: Arc<Api>,
@@ -369,7 +385,7 @@ pub struct Cuda {
     selected: usize,
     stream: Handle,
     event: Handle,
-    shared: bool,
+    host_mapping: HostMapping,
     host_import: bool,
     unified_addressing: bool,
 }
@@ -504,7 +520,11 @@ impl Cuda {
             selected: 0,
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
-            shared: integrated != 0 && mapping != 0,
+            host_mapping: match (mapping != 0, integrated != 0) {
+                (false, _) => HostMapping::Unavailable,
+                (true, false) => HostMapping::Discrete,
+                (true, true) => HostMapping::Shared,
+            },
             host_import: host_import != 0,
             unified_addressing: unified_addressing != 0,
         };
@@ -522,7 +542,26 @@ impl Cuda {
     /// Whether host/device allocations may directly share physical memory.
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn shared_memory(&self) -> bool {
-        self.shared
+        matches!(self.host_mapping, HostMapping::Shared)
+    }
+
+    /// Device address of the pinned host storage, not its device-local mirror.
+    /// Use only in a native submission leasing this allocation. On a discrete
+    /// GPU, writes to this address do not update the device-local mirror.
+    /// # Errors
+    /// Returns Unsupported when mapping is unavailable, or a driver error.
+    pub fn mapped_host_address(&self, allocation: &Allocation) -> Result<u64> {
+        if self.host_mapping == HostMapping::Unavailable {
+            return Err(Error::Unsupported);
+        }
+        let host = Self::pointer(allocation)?;
+        let mut address = 0;
+        // SAFETY: the live allocation owns the registered/pinned host storage;
+        // the driver validates mapping on this context and writes the address.
+        unsafe {
+            check((self.api.mapped_pointer)(&raw mut address, host.cast(), 0))?;
+        }
+        Ok(address)
     }
 
     /// Native `CUstream` for scoped external-library submission.
@@ -616,7 +655,7 @@ impl Cuda {
     const fn reserve(&self, bytes: usize, host_bytes: usize, available: Memory) -> Result<Memory> {
         let cost = Memory {
             host: host_bytes,
-            device: if self.shared && host_bytes != 0 {
+            device: if self.shared_memory() && host_bytes != 0 {
                 0
             } else {
                 bytes
@@ -640,7 +679,7 @@ impl Cuda {
         // On discrete hardware use a separate device allocation.
         unsafe {
             if let Some(h) = &a.host
-                && self.shared
+                && self.shared_memory()
             {
                 check((self.api.mapped_pointer)(
                     &raw mut a.address,
@@ -669,7 +708,7 @@ unsafe impl Backend for Cuda {
         Capabilities {
             backend: "cuda",
             native_queues: self.slots.len(),
-            shared_host_memory: self.shared,
+            shared_host_memory: self.shared_memory(),
             host_import: self.host_import,
             import_alignment: None,
         }
@@ -695,7 +734,7 @@ unsafe impl Backend for Cuda {
                 check((self.api.host_alloc)(
                     &raw mut raw,
                     bytes,
-                    if self.shared { HOST_DEVICE_MAP } else { 0 },
+                    self.host_mapping.flags(),
                 ))?;
                 let pointer = NonNull::new(raw.cast::<u8>()).ok_or(Error::Budget)?;
                 Some(Host::Pinned(pointer))
@@ -722,7 +761,7 @@ unsafe impl Backend for Cuda {
             check((self.api.register)(
                 memory.as_ptr().cast(),
                 memory.allocated_bytes(),
-                if self.shared { HOST_DEVICE_MAP } else { 0 },
+                self.host_mapping.flags(),
             ))?;
         }
         Ok((self.create(bytes, Some(Host::Imported(memory)))?, cost))
