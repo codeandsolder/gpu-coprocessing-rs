@@ -1,0 +1,200 @@
+[
+  {
+    "name": "libaddr2line-9b2c7b5edbe60564.rlib",
+    "size": 28890,
+    "source_size": 28890,
+    "sha256": "d0936d5aceaea379e7d4b1fc58608b492c109411a4dead6eaaac80ff196a7900"
+  },
+  {
+    "name": "libadler2-6572efb30ec109f6.rlib",
+    "size": 10652,
+    "source_size": 10652,
+    "sha256": "1987d8756f8ed2d48d4ae2ae8d2768ed08dfb9d802eec20a625e3d5f1cea1efe"
+  },
+  {
+    "name": "liballoc-fc767d8b6ef6e70e.rlib",
+    "size": 1010972,
+    "source_size": 1010972,
+    "sha256": "45af987ddeec70b4cad117d0ddb6f9ebb8b95b2b11bb57d249d067878fe2e8cb"
+  },
+  {
+    "name": "libcfg_if-74cf4b8a764d1a89.rlib",
+    "size": 5386,
+    "source_size": 5386,
+    "sha256": "60e04392c24b51ad885c9cfd82612c7b91db231d6193e08944134fdfa36576b7"
+  },
+  {
+    "name": "libcompiler_builtins-5d94434f79eb1f43.rlib",
+    "size": 2097152,
+    "source_size": 5276706,
+    "sha256": "1cc62fa37194079ef1bcac226471345cbc2652650d0505debe001229a6829974"
+  },
+  {
+    "name": "libcore-1ac0b083f5bb8cd0.rlib",
+    "size": 2097152,
+    "source_size": 3026100,
+    "sha256": "2507e89262d8518ee795beec5d8a1e95526d5f4a1624b802f21eee3f33a63f52"
+  },
+  {
+    "name": "libgetopts-b648cae10259feb6.rlib",
+    "size": 726156,
+    "source_size": 726156,
+    "sha256": "7d6e7e7ca01d3f6e4540c0e2e4327af6483bff7833c1d87def4482cb69256fe7"
+  },
+  {
+    "name": "libgimli-4dac2013004c61d3.rlib",
+    "size": 1059130,
+    "source_size": 1059130,
+    "sha256": "9a200fceeebbe824100d3c6fc58bc8c541a5de9d93908ded63d3b8365b27e1ba"
+  },
+  {
+    "name": "libhashbrown-6911bf763639317c.rlib",
+    "size": 42472,
+    "source_size": 42472,
+    "sha256": "6010bfdc050955f7ddb553abc2b2c4d8418fc3d89ec9ca03f49d898f388af6fb"
+  },
+  {
+    "name": "liblibc-bc1f38b7b085ea5a.rlib",
+    "size": 40690,
+    "source_size": 40690,
+    "sha256": "4f6d8f8fb7cdb0665763e174b93a0e9ba3b7a0e1783858d15c75369253a45210"
+  },
+  {
+    "name": "libmemchr-b304a67c13ea6643.rlib",
+    "size": 413546,
+    "source_size": 413546,
+    "sha256": "c37e0ce9ea719673f2ed82aa337a44e4ab8e970cfd33f06f8efa198923b210b1"
+  },
+  {
+    "name": "libminiz_oxide-f4303264787e06ff.rlib",
+    "size": 111302,
+    "source_size": 111302,
+    "sha256": "fe10fe26072c2f24296535e9185130f7629da002a386a63f87350c5b50b1ac91"
+  },
+  {
+    "name": "libobject-f94bb5541aab7253.rlib",
+    "size": 263778,
+    "source_size": 263778,
+    "sha256": "75d5812cf818e1204b88f8e8d2ccef1089f348c8e6c544d39f696e5dd3a966e0"
+  },
+  {
+    "name": "libpanic_abort-fd494f1310136f58.rlib",
+    "size": 11068,
+    "source_size": 11068,
+    "sha256": "2afa9d21ecb5ba54ef52410c4487efec9e26ff7007fadef1b3f61dcf5b358d3d"
+  },
+  {
+    "name": "libpanic_unwind-1650b34fcecc98c4.rlib",
+    "size": 33598,
+    "source_size": 33598,
+    "sha256": "ff6a2766cd4bb9bd2b879920a199b060c56ed371b5c88c4a3c88ef50483619f1"
+  },
+  {
+    "name": "libproc_macro-6bdd2e4afdf70923.rlib",
+    "size": 2097152,
+    "source_size": 4344212,
+    "sha256": "fc9e9d41561be5c5a3a0a117bcf9dff0f24734ba02074d0fc1b4888b309def22"
+  },
+  {
+    "name": "libprofiler_builtins-0a42286d11423587.rlib",
+    "size": 499992,
+    "source_size": 499992,
+    "sha256": "b21bd6c4292541cae46cd7cf2887f3703286051032c48f116fd07f37e13bd71e"
+  },
+  {
+    "name": "librustc_demangle-852fe1517f6f9062.rlib",
+    "size": 242252,
+    "source_size": 242252,
+    "sha256": "b782e0f97b80a44d0eee9147c6707c1d5e9c317c4788a8c1022573435943b2b8"
+  },
+  {
+    "name": "librustc_literal_escaper-d2c781e822180ae3.rlib",
+    "size": 5544,
+    "source_size": 5544,
+    "sha256": "538f22777523463bcc7c2a36f44ed526cb1cc263a0bc21de19fa30fa5cab83a1"
+  },
+  {
+    "name": "librustc_std_workspace_alloc-129127512f2901d5.rlib",
+    "size": 5592,
+    "source_size": 5592,
+    "sha256": "c2ae712ddc5b955ce1707040d3daa36ed96824e2be7adc3500ff9a1b62966bc4"
+  },
+  {
+    "name": "librustc_std_workspace_core-65c9cc6ba5ab1e94.rlib",
+    "size": 5582,
+    "source_size": 5582,
+    "sha256": "552839b9f8e9d063a6cd41e89eb3fbf8c5bbb2a61dd788946e1b8c01e640f34b"
+  },
+  {
+    "name": "librustc_std_workspace_std-2e39c77ca0da4982.rlib",
+    "size": 5564,
+    "source_size": 5564,
+    "sha256": "11ca08cb24482374b5faa7d2e90ac8573e8b4995520c2aae41b8f7b8abb07243"
+  },
+  {
+    "name": "libstd-3796978b49f25b51.rlib",
+    "size": 2097152,
+    "source_size": 12185978,
+    "sha256": "d508982fea64a54dc23a1932557aafc461015be2c05ec52e32fe4cfba1eba66d"
+  },
+  {
+    "name": "libstd_detect-e488745ccda332a2.rlib",
+    "size": 65562,
+    "source_size": 65562,
+    "sha256": "f15850e878a5a5ac3baae0d074b236892768baba796e59acc7f5ccbd0410b1dc"
+  },
+  {
+    "name": "libsysroot-b83d5c1153c8a107.rlib",
+    "size": 5412,
+    "source_size": 5412,
+    "sha256": "a523ee148e5287f42da030f241d7535ba7b1ecafcc69dbcec08946fc8ee753b0"
+  },
+  {
+    "name": "libtest-a479087b611395ab.rlib",
+    "size": 2097152,
+    "source_size": 7064976,
+    "sha256": "e793e8842de059a37179160e03716e28f3227ebbcfda1070bf6c873b4e65cc39"
+  },
+  {
+    "name": "libunwind-db2f5d5dbb928350.rlib",
+    "size": 5402,
+    "source_size": 5402,
+    "sha256": "b5d5ea0208de452a9a48536c73d87a51982cb77942c8907043efc18f8035bd5a"
+  },
+  {
+    "name": "cargo",
+    "size": 2097152,
+    "source_size": 36402192,
+    "sha256": "15d2b2a217a230280435fb43641c232eee9156a0ecffacbadb0ee8ba51b318ac"
+  },
+  {
+    "name": "cargo-clippy",
+    "size": 1220296,
+    "source_size": 1220296,
+    "sha256": "21cdfea5e6ee2ee5f9298251f3414635ede0e2f7526d175e0b0c5aec21093edb"
+  },
+  {
+    "name": "cargo-fmt",
+    "size": 2062280,
+    "source_size": 2062280,
+    "sha256": "110a2013eb633f4517e4f2106ca0e406a8949a3d753ea117358dbe07ea5b4c34"
+  },
+  {
+    "name": "cargo-miri",
+    "size": 2097152,
+    "source_size": 2446688,
+    "sha256": "152e8c919c3b01ab6f9472a81ed68ffac4ee7911e0150e98f2e45a00a471f81f"
+  },
+  {
+    "name": "clippy-driver",
+    "size": 2097152,
+    "source_size": 15967936,
+    "sha256": "f41f1f8c1813a3cd1a86484d83f976cdd80fc90cdd7a9ddf707ba546b9143fee"
+  },
+  {
+    "name": "miri",
+    "size": 507490,
+    "source_size": 11558544,
+    "sha256": "10f7572e98576c83ac52f227baed9633322d045b3b9ec3bedc5a3500145246e3"
+  }
+]

@@ -1,0 +1,147 @@
+== intel-1-default.log ==
+[gdz] gpu: Intel(R) UHD Graphics 600 (GLK 2), wave32
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] gpu kernel 1961.50 ms = 13 MB/s; upload 9.2 MB 3.65 ms, download 4.13 ms, host memcpy in 1.77 out 154.71 ms, submit to fence 1970.14 ms; end to end 2126.61 ms = 12 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m13.183s
+user	0m1.011s
+sys	0m0.092s
+== intel-1-root10.log ==
+[gdz] gpu: Intel(R) UHD Graphics 600 (GLK 2), wave32
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] gpu kernel 1688.14 ms = 15 MB/s; upload 9.2 MB 3.69 ms, download 4.21 ms, host memcpy in 1.85 out 156.93 ms, submit to fence 1696.78 ms; end to end 1855.56 ms = 14 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m50.752s
+user	0m39.387s
+sys	0m0.938s
+== intel-1-root8.log ==
+[gdz] gpu: Intel(R) UHD Graphics 600 (GLK 2), wave32
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] gpu kernel 1879.64 ms = 13 MB/s; upload 9.2 MB 3.64 ms, download 4.06 ms, host memcpy in 1.83 out 154.79 ms, submit to fence 1888.32 ms; end to end 2044.93 ms = 12 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m52.085s
+user	0m39.653s
+sys	0m0.863s
+== intel-l1.log ==
+[gdz] gpu: Intel(R) UHD Graphics 600 (GLK 2), wave32
+[gdz] toolchain-l1.gdz: 9684076 bytes, 384 tiles, 25165824 bytes of output (ratio 0.385)
+[gdz] cpu 1 thread: 414.58 ms = 61 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 1741.21 ms = 14 MB/s; upload 9.7 MB 3.90 ms, download 4.12 ms, host memcpy in 1.91 out 154.82 ms, submit to fence 1750.00 ms; end to end 1906.73 ms = 13 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m55.342s
+user	0m41.853s
+sys	0m0.970s
+== intel-l6.log ==
+[gdz] gpu: Intel(R) UHD Graphics 600 (GLK 2), wave32
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] cpu 1 thread: 394.20 ms = 64 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 1759.90 ms = 14 MB/s; upload 9.2 MB 3.73 ms, download 4.31 ms, host memcpy in 1.78 out 154.88 ms, submit to fence 1768.76 ms; end to end 1925.42 ms = 13 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m15.729s
+user	0m3.178s
+sys	0m0.098s
+== intel-native-smoke.log ==
+d75e82424c85eafd07eae83f59dbbfb5fbb363584e02b9a481f7775ce45dbf13  native-smoke
+pipeline backend=vulkan streams=1 native_queues=1 peak=1 payload_mib=96 seconds=7.039190
+pipeline backend=vulkan streams=2 native_queues=1 peak=2 payload_mib=96 seconds=7.027410
+pipeline backend=vulkan streams=3 native_queues=1 peak=3 payload_mib=96 seconds=6.947968
+pipeline backend=vulkan streams=4 native_queues=1 peak=3 payload_mib=96 seconds=6.986953
+== intel-wave64.log ==
+[gdz] no gpu: requested subgroup size is outside the device range
+== intel-zstd-cpu.log ==
+Loading toolchain24.bin...
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->  10021832 (x2.511),  174.5 MB/s
+ |-toolchain24.bin   :  25165824 ->  10021832 (x2.511),  174.5 MB/s,  408.3 MB/s
+ 1#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9810275 (x2.565),  153.7 MB/s
+ |-toolchain24.bin   :  25165824 ->   9810275 (x2.565),  153.7 MB/s,  385.5 MB/s
+ 2#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9704417 (x2.593),  122.0 MB/s
+ |-toolchain24.bin   :  25165824 ->   9704417 (x2.593),  122.0 MB/s,  393.2 MB/s
+ 3#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9567127 (x2.630),  114.1 MB/s
+ |-toolchain24.bin   :  25165824 ->   9567127 (x2.630),  114.1 MB/s,  370.3 MB/s
+ 4#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9407856 (x2.675),   50.4 MB/s
+ |-toolchain24.bin   :  25165824 ->   9407856 (x2.675),   50.4 MB/s,  370.3 MB/s
+ 5#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9277679 (x2.713),   37.1 MB/s
+ |-toolchain24.bin   :  25165824 ->   9277679 (x2.713),   37.1 MB/s,  381.6 MB/s
+ /-toolchain24.bin   :  25165824 ->   9277679 (x2.713),   37.4 MB/s
+ 6#
+Loading toolchain24.bin...
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9444040 (x2.665),  172.4 MB/s
+ |-toolchain24.bin   :  25165824 ->   9444040 (x2.665),  172.4 MB/s,  476.2 MB/s
+ 1#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   9144125 (x2.752),  129.4 MB/s
+ |-toolchain24.bin   :  25165824 ->   9144125 (x2.752),  129.4 MB/s,  462.6 MB/s
+ 2#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   8938995 (x2.815),  120.1 MB/s
+ |-toolchain24.bin   :  25165824 ->   8938995 (x2.815),  120.1 MB/s,  433.0 MB/s
+ 3#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   8853007 (x2.843),   49.6 MB/s
+ |-toolchain24.bin   :  25165824 ->   8853007 (x2.843),   49.6 MB/s,  462.6 MB/s
+ /-toolchain24.bin   :  25165824 ->   8853007 (x2.843),   49.6 MB/s
+ 4#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   8803725 (x2.859),   42.6 MB/s
+ |-toolchain24.bin   :  25165824 ->   8803725 (x2.859),   42.6 MB/s,  467.7 MB/s
+ /-toolchain24.bin   :  25165824 ->   8803725 (x2.859),   43.2 MB/s
+ 5#
+ |-toolchain24.bin   :  25165824 ->
+ |-toolchain24.bin   :  25165824 ->   8685506 (x2.897),   35.1 MB/s
+ |-toolchain24.bin   :  25165824 ->   8685506 (x2.897),   35.1 MB/s,  477.7 MB/s
+ /-toolchain24.bin   :  25165824 ->   8685506 (x2.897),   35.2 MB/s
+ 6#
+== reno-default.log ==
+[gdz] gpu: AMD Radeon Graphics (RADV RENOIR), wave64
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] cpu 1 thread: 253.68 ms = 99 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 40.90 ms = 615 MB/s; upload 9.2 MB 1.53 ms, download 1.85 ms, host memcpy in 1.13 out 2.28 ms, submit to fence 47.29 ms; end to end 50.70 ms = 496 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m4.655s
+user	0m1.285s
+sys	0m0.223s
+== reno-ring256.log ==
+[gdz] gpu: AMD Radeon Graphics (RADV RENOIR), wave64
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] cpu 1 thread: 264.50 ms = 95 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 58.38 ms = 431 MB/s; upload 9.2 MB 1.53 ms, download 2.41 ms, host memcpy in 3.37 out 2.34 ms, submit to fence 63.79 ms; end to end 69.50 ms = 362 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m2.862s
+user	0m1.313s
+sys	0m0.178s
+== reno-root10.log ==
+[gdz] gpu: AMD Radeon Graphics (RADV RENOIR), wave64
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] cpu 1 thread: 277.07 ms = 91 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 45.12 ms = 558 MB/s; upload 9.2 MB 1.52 ms, download 1.82 ms, host memcpy in 1.53 out 2.43 ms, submit to fence 49.23 ms; end to end 53.19 ms = 473 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m2.797s
+user	0m1.338s
+sys	0m0.133s
+== reno-root8.log ==
+[gdz] gpu: AMD Radeon Graphics (RADV RENOIR), wave64
+[gdz] toolchain-l6.gdz: 9214316 bytes, 384 tiles, 25165824 bytes of output (ratio 0.366)
+[gdz] cpu 1 thread: 269.08 ms = 94 MB/s (best round)
+[gdz] cpu output matches toolchain24.bin byte for byte (25165824 bytes)
+[gdz] gpu kernel 37.46 ms = 672 MB/s; upload 9.2 MB 0.76 ms, download 2.08 ms, host memcpy in 0.79 out 3.14 ms, submit to fence 41.61 ms; end to end 45.55 ms = 553 MB/s (best round)
+[gdz] gpu output matches toolchain24.bin byte for byte (25165824 bytes)
+real	0m2.219s
+user	0m1.350s
+sys	0m0.110s
