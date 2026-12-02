@@ -480,9 +480,10 @@ fn failed_fence_poisoning_preserves_dependency_order() -> Result<()> {
     seen.recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| Error::Closed)?;
     let (executed, observed) = mpsc::channel();
-    // SAFETY: dependent command cannot start before the earlier fence.
     let dropped = Arc::new(AtomicBool::new(false));
     let witness = DropWitness(Arc::clone(&dropped));
+    // SAFETY: the mock touches no native resources, and the dependent
+    // command cannot start before the earlier fence.
     let mut later = unsafe {
         device.submit(std::slice::from_ref(&buffer), move |_, _| {
             drop(witness);
