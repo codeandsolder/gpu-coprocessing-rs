@@ -180,6 +180,7 @@ struct State {
     closing: bool,
     gpu_dirty: bool,
     review_at: Instant,
+    review_depth: usize,
 }
 
 struct Shared {
@@ -343,6 +344,7 @@ impl State {
                 .unwrap_or_default();
             self.review_at = policy::add(now, interval).unwrap_or(now);
             self.gpu_dirty = false;
+            self.review_depth = self.pending.len();
         }
         choice
     }
@@ -406,22 +408,13 @@ impl State {
         }
     }
 
-    fn remove_accounting(
-        &mut self,
-        jobs: &[Delivery],
-        started: Instant,
-        finished: Instant,
-        kind: Kind,
-    ) {
+    fn remove_accounting(&mut self, jobs: &[Delivery], started: Instant, kind: Kind) {
         for job in jobs {
             self.stats.bytes -= job.bytes;
             self.stats.frames -= 1;
             let dwell = started.saturating_duration_since(job.submitted);
             self.stats.queue_dwell = self.stats.queue_dwell.saturating_add(dwell);
             self.stats.peak_dwell = self.stats.peak_dwell.max(dwell);
-            if job.deadline.is_some_and(|d| finished > d) {
-                self.stats.late_frames = self.stats.late_frames.saturating_add(1);
-            }
             let count = if job.result.is_err() {
                 &mut self.stats.failed_frames
             } else if kind == Kind::Cpu {
@@ -434,6 +427,17 @@ impl State {
         if kind == Kind::Gpu && jobs.iter().all(|job| job.result.is_ok()) {
             self.stats.gpu_batches = self.stats.gpu_batches.saturating_add(1);
             self.stats.peak_batch = self.stats.peak_batch.max(jobs.len());
+        }
+    }
+
+    fn mark_retired(&mut self, deliveries: &mut [Delivery], now: Instant) {
+        for delivery in deliveries {
+            if let Ok(result) = &mut delivery.result {
+                result.latency = now.saturating_duration_since(delivery.submitted);
+            }
+            if delivery.deadline.is_some_and(|deadline| now > deadline) {
+                self.stats.late_frames = self.stats.late_frames.saturating_add(1);
+            }
         }
     }
 
@@ -497,6 +501,7 @@ impl Executor {
                 closing: false,
                 gpu_dirty: false,
                 review_at: Instant::now(),
+                review_depth: 0,
             }),
             changed: Condvar::new(),
         });
@@ -579,7 +584,12 @@ impl Executor {
                 completion
             })
             .collect();
-        state.dispatch(now, true);
+        state.gpu_dirty = true;
+        // A growing burst may justify a fresh scan before the measured
+        // cooldown expires. Geometric growth bounds repeated small-arrival
+        // reviews; idle GPU waiters also wake once at the review deadline.
+        let grew = state.pending.len() > state.review_depth.saturating_mul(2);
+        state.dispatch(now, grew);
         drop(state);
         self.shared.changed.notify_all();
         Ok(completions)
@@ -634,10 +644,24 @@ fn claim(shared: &Shared, index: usize) -> Option<(Vec<Job>, Instant, Kind)> {
         {
             return None;
         }
-        state = shared
-            .changed
-            .wait(state)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.lanes[index].kind == Kind::Gpu && state.gpu_dirty && !state.pending.is_empty() {
+            let wait = state.review_at.saturating_duration_since(now);
+            if wait.is_zero() {
+                state.dispatch(now, false);
+                shared.changed.notify_all();
+            } else {
+                state = shared
+                    .changed
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        } else {
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -717,18 +741,21 @@ fn finish(
     }
     // Convert/destroy all plaintext before returning its admission credit.
     // Raw bypass moves it into the output rather than retaining a second copy.
-    let deliveries = retire(jobs, result, kind, started, now);
-    state.remove_accounting(&deliveries, started, now, kind);
-    let abandoned = if state.has_cpu() {
-        state.dispatch(now, kind == Kind::Gpu || disable);
+    let mut deliveries = retire(jobs, result, kind, started, now);
+    state.remove_accounting(&deliveries, started, kind);
+    let mut abandoned = if state.has_cpu() {
+        state.dispatch(Instant::now(), kind == Kind::Gpu || disable);
         Vec::new()
     } else {
         state.closing = true;
         let pending = state.pending.drain(..).collect::<Vec<_>>();
         let pending = retire(pending, Err(Error::Closed), Kind::Cpu, now, now);
-        state.remove_accounting(&pending, now, now, Kind::Cpu);
+        state.remove_accounting(&pending, now, Kind::Cpu);
         pending
     };
+    let retired = Instant::now();
+    state.mark_retired(&mut deliveries, retired);
+    state.mark_retired(&mut abandoned, retired);
     drop(state);
     shared.changed.notify_all();
     publish(deliveries);

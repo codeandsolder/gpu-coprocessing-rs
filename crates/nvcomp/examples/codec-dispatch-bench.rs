@@ -220,11 +220,14 @@ fn calibrate(
                 }
             }
             let median = quantile(&mut wall, 50)?;
-            let service = quantile(&mut wall, 90)?;
+            let p90 = quantile(&mut wall, 90)?;
+            // Avoid an optimistic GPU forecast or pessimistic CPU-only
+            // counterfactual. CPU median and GPU p90 are calibrated separately.
+            let service = if kind == Kind::Cpu { median } else { p90 };
             eprintln!(
                 "calibration,{kind:?},{count},{size},{:.6},{:.6},{:.6}",
                 millis(median),
-                millis(service),
+                millis(p90),
                 millis(quantile(&mut cpu, 50)?)
             );
             samples.push(Sample {
@@ -356,45 +359,40 @@ fn benchmark(
     executor: &Executor,
     corpus: &[Box<[u8]>],
     config: &Config,
+    round: usize,
 ) -> Result<()> {
-    Summary::collect(corpus, run(executor, corpus, config)?)?;
     let raw = corpus.iter().map(|f| f.len()).sum::<usize>();
-    for round in 0..config.rounds {
-        let before = executor.statistics();
-        let cpu = cpu_time()?;
-        let start = Instant::now();
-        let output = run(executor, corpus, config)?;
-        let wall = start.elapsed();
-        let cpu = cpu_time()?.checked_sub(cpu).ok_or(Error::Range)?;
-        let after = executor.statistics();
-        let mut s = Summary::collect(corpus, output)?;
-        if after.frames != 0
-            || after.bytes != 0
-            || after.failed_frames != 0
-            || after.gpu_failures != 0
-        {
-            return Err(Error::Closed);
-        }
-        println!(
-            "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{}",
-            corpus.len(),
-            s.wire,
-            wall.as_secs_f64(),
-            cpu.as_secs_f64(),
-            millis(quantile(&mut s.latency, 50)?),
-            millis(quantile(&mut s.latency, 95)?),
-            millis(quantile(&mut s.latency, 99)?),
-            millis(quantile(&mut s.dwell, 50)?),
-            millis(quantile(&mut s.dwell, 95)?),
-            millis(quantile(&mut s.dwell, 99)?),
-            s.gpu,
-            after.gpu_batches - before.gpu_batches,
-            after.peak_batch,
-            after.late_frames - before.late_frames,
-            after.peak_bytes,
-            after.gpu_reviews - before.gpu_reviews
-        );
+    let before = executor.statistics();
+    let cpu = cpu_time()?;
+    let start = Instant::now();
+    let output = run(executor, corpus, config)?;
+    let wall = start.elapsed();
+    let cpu = cpu_time()?.checked_sub(cpu).ok_or(Error::Range)?;
+    let after = executor.statistics();
+    let mut s = Summary::collect(corpus, output)?;
+    if after.frames != 0 || after.bytes != 0 || after.failed_frames != 0 || after.gpu_failures != 0
+    {
+        return Err(Error::Closed);
     }
+    println!(
+        "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{}",
+        corpus.len(),
+        s.wire,
+        wall.as_secs_f64(),
+        cpu.as_secs_f64(),
+        millis(quantile(&mut s.latency, 50)?),
+        millis(quantile(&mut s.latency, 95)?),
+        millis(quantile(&mut s.latency, 99)?),
+        millis(quantile(&mut s.dwell, 50)?),
+        millis(quantile(&mut s.dwell, 95)?),
+        millis(quantile(&mut s.dwell, 99)?),
+        s.gpu,
+        after.gpu_batches - before.gpu_batches,
+        after.peak_batch,
+        after.late_frames - before.late_frames,
+        after.peak_bytes,
+        after.gpu_reviews - before.gpu_reviews
+    );
     Ok(())
 }
 
@@ -455,20 +453,24 @@ fn main() -> Result<()> {
     println!(
         "mode,round,frames,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,latency_p50_ms,latency_p95_ms,latency_p99_ms,dwell_p50_ms,dwell_p95_ms,dwell_p99_ms,gpu_frames,gpu_batches,peak_batch,late_frames,peak_bytes,gpu_reviews"
     );
-    benchmark(
-        "cpu",
-        &Executor::new(limits, workers(&config, &cpu, None)?)?,
-        &corpus,
-        &config,
+    let cpu_only = Executor::new(limits, workers(&config, &cpu, None)?)?;
+    let mixed = Executor::new(
+        limits,
+        workers(&config, &cpu, Some((&gpu, &device, codec)))?,
     )?;
-    benchmark(
-        "mixed",
-        &Executor::new(
-            limits,
-            workers(&config, &cpu, Some((&gpu, &device, codec)))?,
-        )?,
-        &corpus,
-        &config,
-    )?;
+    Summary::collect(&corpus, run(&cpu_only, &corpus, &config)?)?;
+    Summary::collect(&corpus, run(&mixed, &corpus, &config)?)?;
+    for round in 0..config.rounds {
+        let modes = if round % 2 == 0 {
+            [("cpu", &cpu_only), ("mixed", &mixed)]
+        } else {
+            [("mixed", &mixed), ("cpu", &cpu_only)]
+        };
+        for (label, executor) in modes {
+            benchmark(label, executor, &corpus, &config, round)?;
+        }
+    }
+    drop(mixed);
+    drop(cpu_only);
     device.shutdown()
 }
