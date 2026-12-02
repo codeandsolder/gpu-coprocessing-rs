@@ -105,7 +105,9 @@ in the first chain. Plain inputs and known-length decode outputs are
 densely packed at the required alignment; compressed decode inputs are
 packed too. These ranges use contiguous DMA plus bounded metadata.
 Encode retains bounded output slots and exact scatter DMA; GPU
-compaction is a separately measured policy choice. Independent arenas
+compaction is a separately measured policy choice and reuses the consumed
+plain input allocation, enlarged only for the checked worst-case extent.
+Encode-only compact arenas have no encoded host mirror. Independent arenas
 overlap through the runtime. Both encode and trusted decode expose
 input leases for direct caller IO into pinned/shared memory.
 

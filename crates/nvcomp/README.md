@@ -52,11 +52,12 @@ bounded output slots. Trusted decompression packs both input and output,
 so all known output bytes and metadata can be returned by the first
 submission. Output borrows the arena and exposes exact host slices;
 dropping it returns the read mapping to the runtime. No padded-slot transfers or per-frame native allocation are required.
-For many small frames, `EncodingOutput::Compact` reserves an additional
-encoded-sized buffer and uses two CUDA kernels (parallel prefix scan and
-vectorized copy) to enable contiguous readback; use measured workload
-performance to select it instead of scatter DMA. Device scratch is reused
-after the codec completes. The exact Zstd representation is unchanged.
+For many small frames, `EncodingOutput::Compact` uses two CUDA kernels
+(parallel prefix scan and vectorized copy) to enable contiguous readback.
+The consumed plain input buffer is reused for compact output, growing only
+if the worst-case encoded extent exceeds its original capacity. Encode-only
+compact arenas also omit the encoded host mirror. Device scratch is reused
+after the codec completes. Select compaction using measured workload performance. The exact Zstd representation is unchanged.
 
 The adapter produces independent standard Zstd frames, not a CAS-specific
 envelope. Wire framing, raw fallback selection, digest, queuing and
