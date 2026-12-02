@@ -100,3 +100,9 @@ See [real CAS experiment](../../docs/experiments/20261202-nvcomp/README.md).
 The benchmark uses a dynamically loaded independent CPU Zstd library
 to verify both directions, and runs on the actual device outside the
 managed compiler sandbox. Native ARM hardware remains untested.
+The optional completion argument follows the output mode: `callback`,
+`event`, a fixed query interval in microseconds, or `initial:maximum`
+for exponential query backoff. On the tested RTX3080 WSL driver,
+`10:200` substantially reduces small-batch latency at similar bulk CPU
+cost to callbacks; native Linux blocking events are efficient. See the
+[matched completion measurements](../../docs/experiments/20261202-cuda-completion/README.md).

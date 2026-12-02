@@ -1,0 +1,105 @@
+results/bulk-32-10.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+results/bulk-32-200.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+results/bulk-32-50.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+results/bulk-32-callback.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+results/bulk-32-event.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+results/bulk-8-10.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+results/bulk-8-200.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+results/bulk-8-50.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+results/bulk-8-callback.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+results/bulk-8-event.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+results/small-1-10.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-1-200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-1-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-16-10.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-16-200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-16-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-16-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-16-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-1-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-1-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-256-10.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-256-200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-256-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-256-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-256-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-4-10.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-4-200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-4-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-4-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-4-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-64-10.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-64-200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-64-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-64-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+results/small-64-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-bulk-32-10:1000.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p1-bulk-32-10:200.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p1-bulk-32-50.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p1-bulk-32-callback.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p1-bulk-32-event.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p1-bulk-8-10:1000.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p1-bulk-8-10:200.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p1-bulk-8-50.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p1-bulk-8-callback.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p1-bulk-8-event.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p1-small-1-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-1-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-1-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-16-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-16-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-16-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-16-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-16-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-1-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-1-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-256-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-256-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-256-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-256-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-256-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-4-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-4-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-4-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-4-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-4-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-64-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-64-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-64-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-64-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p1-small-64-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-bulk-32-10:1000.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p2-bulk-32-10:200.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p2-bulk-32-50.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p2-bulk-32-callback.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p2-bulk-32-event.log verified encode: objects=31 frames=705 stored_bytes=8093661; verified decode: objects=31 frames=705 stored_bytes=8474229; peak_in_flight=2
+adaptive/p2-bulk-8-10:1000.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p2-bulk-8-10:200.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p2-bulk-8-50.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p2-bulk-8-callback.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p2-bulk-8-event.log verified encode: objects=31 frames=2766 stored_bytes=8816187; verified decode: objects=31 frames=2766 stored_bytes=8993329; peak_in_flight=2
+adaptive/p2-small-1-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-1-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-1-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-16-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-16-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-16-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-16-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-16-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-1-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-1-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-256-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-256-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-256-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-256-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-256-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-4-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-4-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-4-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-4-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-4-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-64-10:1000.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-64-10:200.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-64-50.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-64-callback.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1
+adaptive/p2-small-64-event.log verified encode: objects=300 frames=300 stored_bytes=566824; peak_in_flight=1

@@ -24,6 +24,10 @@ allow-test-panics-reason = "Assertions in runtime conformance tests"
 name = "native-smoke"
 required-features = ["hardware"]
 
+[[example]]
+name = "cuda-fence-bench"
+required-features = ["cuda"]
+
 [workspace]
 members = ["crates/nvcomp"]
 resolver = "3"

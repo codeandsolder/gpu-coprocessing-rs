@@ -4,7 +4,10 @@
 #[path = "codec-bench/reference.rs"]
 mod reference;
 
-use gpu_coprocessing::{Device, Error, Limits, Memory, Result, cuda::Cuda};
+use gpu_coprocessing::{
+    Device, Error, Limits, Memory, Result,
+    cuda::{CompletionMode, Cuda},
+};
 use gpu_coprocessing_nvcomp::{Batch, EncodingOutput, Workload, Zstd};
 use reference::Reference;
 use std::{
@@ -299,6 +302,7 @@ struct Config {
     rounds: usize,
     workload: Workload,
     output: EncodingOutput,
+    completion: CompletionMode,
 }
 
 impl Config {
@@ -339,6 +343,22 @@ impl Config {
             Some("mapped") => EncodingOutput::Mapped,
             _ => return Err(Error::Range),
         };
+        let completion = match args
+            .next()
+            .map(|value| value.into_string().map_err(|_| Error::Range))
+            .transpose()?
+            .as_deref()
+        {
+            None | Some("callback") => CompletionMode::Callback,
+            Some("event") => CompletionMode::Event,
+            Some(interval) => {
+                let (initial, maximum) = interval.split_once(':').unwrap_or((interval, interval));
+                CompletionMode::Query {
+                    initial: Duration::from_micros(initial.parse().map_err(|_| Error::Range)?),
+                    maximum: Duration::from_micros(maximum.parse().map_err(|_| Error::Range)?),
+                }
+            }
+        };
         if chunk == 0 || capacity == 0 || slots == 0 || rounds == 0 || args.next().is_some() {
             return Err(Error::Range);
         }
@@ -351,6 +371,7 @@ impl Config {
             rounds,
             workload,
             output,
+            completion,
         })
     }
 }
@@ -369,7 +390,7 @@ fn main() -> Result<()> {
             pending: config.slots.checked_mul(8).ok_or(Error::Range)?,
             streams: config.slots,
         },
-        |_| Cuda::open(0),
+        move |_| Cuda::open_with_completion(0, config.completion),
     )?;
     let mut batches = (0..config.slots)
         .map(|_| {
@@ -384,11 +405,12 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let stats = device.statistics()?.wait()?;
     eprintln!(
-        "arenas={} chunk={} frames={} output={:?} pinned={} device={}",
+        "arenas={} chunk={} frames={} output={:?} completion={:?} pinned={} device={}",
         config.slots,
         config.chunk,
         config.capacity,
         config.output,
+        config.completion,
         stats.reserved.host,
         stats.reserved.device
     );
