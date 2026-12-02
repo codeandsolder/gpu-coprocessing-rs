@@ -36,6 +36,21 @@ pub enum EncodedFrame {
     Raw(Box<[u8]>),
 }
 
+/// Completed frame and timing at the executor boundary.
+#[derive(Debug)]
+pub struct FrameResult {
+    /// Original or compressed representation, with raw bypass applied.
+    pub frame: EncodedFrame,
+    /// Worker that successfully completed this request.
+    pub kind: Kind,
+    /// Time before the final worker started, including any failed GPU attempt.
+    pub dwell: Duration,
+    /// Final worker service time (shared by all frames in a batch).
+    pub service: Duration,
+    /// Submission to retirement, independent of observer polling order.
+    pub latency: Duration,
+}
+
 /// A rejected atomic admission returns every original request unchanged.
 pub struct Rejected {
     /// Why the admission was rejected.
@@ -126,15 +141,15 @@ pub struct Statistics {
 struct Job {
     request: Request,
     submitted: Instant,
-    sender: Sender<EncodedFrame>,
+    sender: Sender<FrameResult>,
 }
 
 struct Delivery {
     bytes: usize,
     submitted: Instant,
     deadline: Option<Instant>,
-    sender: Sender<EncodedFrame>,
-    result: Result<EncodedFrame>,
+    sender: Sender<FrameResult>,
+    result: Result<FrameResult>,
 }
 
 struct Assignment {
@@ -457,7 +472,7 @@ impl Executor {
     pub fn try_submit(
         &self,
         requests: Vec<Request>,
-    ) -> std::result::Result<Vec<Completion<EncodedFrame>>, Rejected> {
+    ) -> std::result::Result<Vec<Completion<FrameResult>>, Rejected> {
         let mut state = self.shared.lock();
         let count = requests.len();
         let bytes = requests.iter().try_fold(0_usize, |n, r| {
@@ -636,7 +651,7 @@ fn finish(
     }
     // Convert/destroy all plaintext before returning its admission credit.
     // Raw bypass moves it into the output rather than retaining a second copy.
-    let deliveries = retire(jobs, result);
+    let deliveries = retire(jobs, result, kind, started, now);
     state.remove_accounting(&deliveries, started, now, kind);
     let abandoned = if state.has_cpu() {
         state.dispatch(now);
@@ -644,7 +659,7 @@ fn finish(
     } else {
         state.closing = true;
         let pending = state.pending.drain(..).collect::<Vec<_>>();
-        let pending = retire(pending, Err(Error::Closed));
+        let pending = retire(pending, Err(Error::Closed), Kind::Cpu, now, now);
         state.remove_accounting(&pending, now, now, Kind::Cpu);
         pending
     };
@@ -655,7 +670,13 @@ fn finish(
     disable
 }
 
-fn retire(jobs: Vec<Job>, result: Result<Vec<Vec<u8>>>) -> Vec<Delivery> {
+fn retire(
+    jobs: Vec<Job>,
+    result: Result<Vec<Vec<u8>>>,
+    kind: Kind,
+    started: Instant,
+    finished: Instant,
+) -> Vec<Delivery> {
     let mut encoded = match result {
         Ok(output) => Ok(output.into_iter()),
         Err(error) => Err(error),
@@ -686,6 +707,13 @@ fn retire(jobs: Vec<Job>, result: Result<Vec<Vec<u8>>>) -> Vec<Delivery> {
                     Err(error.clone())
                 }
             };
+            let result = result.map(|frame| FrameResult {
+                frame,
+                kind,
+                dwell: started.saturating_duration_since(submitted),
+                service: finished.saturating_duration_since(started),
+                latency: finished.saturating_duration_since(submitted),
+            });
             Delivery {
                 bytes: len,
                 submitted,

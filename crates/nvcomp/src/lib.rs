@@ -3,6 +3,7 @@
 //! The application chooses frame sizes, batching and its wire format. No
 //! storage, transport or network trust policy is implemented here.
 mod compact;
+mod dispatch;
 mod ffi;
 mod geometry;
 

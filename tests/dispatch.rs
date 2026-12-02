@@ -1,6 +1,9 @@
 use gpu_coprocessing::{
     Error, Result,
-    dispatch::{EncodedFrame, Encoder, Executor, Kind, Limits, Profile, Request, Sample, Worker},
+    dispatch::{
+        EncodedFrame, Encoder, Executor, FrameResult, Kind, Limits, Profile, Request, Sample,
+        Worker,
+    },
 };
 use std::{
     sync::mpsc,
@@ -69,7 +72,7 @@ fn request(value: u8, deadline: Option<Instant>) -> Request {
 fn submit(
     executor: &Executor,
     requests: Vec<Request>,
-) -> Result<Vec<gpu_coprocessing::Completion<EncodedFrame>>> {
+) -> Result<Vec<gpu_coprocessing::Completion<FrameResult>>> {
     executor.try_submit(requests).map_err(|e| e.error)
 }
 fn recv<T>(rx: &mpsc::Receiver<T>) -> Result<T> {
@@ -108,18 +111,18 @@ fn idle_cpu_and_gpu_batch_skip_expired_request_and_preserve_order() -> Result<()
     assert_eq!(recv(&gpu_rx)?, vec![2, 3, 4, 5]);
     for (i, completion) in results.drain(1..).enumerate() {
         assert_eq!(
-            completion.wait()?,
+            completion.wait()?.frame,
             EncodedFrame::Compressed(vec![u8::try_from(i + 2).map_err(|_| Error::Range)?])
         );
     }
     assert_eq!(executor.statistics().gpu_frames, 4);
     release.send(()).map_err(|_| Error::Closed)?;
-    let raw = first.pop().ok_or(Error::Range)?.wait()?;
+    let raw = first.pop().ok_or(Error::Range)?.wait()?.frame;
     assert_eq!(raw, EncodedFrame::Raw(vec![0; 64].into_boxed_slice()));
     assert_eq!(recv(&cpu_rx)?, vec![1]);
     release.send(()).map_err(|_| Error::Closed)?;
     assert_eq!(
-        results.pop().ok_or(Error::Range)?.wait()?,
+        results.pop().ok_or(Error::Range)?.wait()?.frame,
         EncodedFrame::Compressed(vec![1])
     );
     let stats = executor.statistics();
@@ -146,7 +149,7 @@ fn gpu_failure_requeues_owned_frames_once_and_cpu_remains_available() -> Result<
     assert_eq!(recv(&gpu_rx)?, vec![1, 2, 3, 4]);
     for (i, result) in results.into_iter().enumerate() {
         assert_eq!(
-            result.wait()?,
+            result.wait()?.frame,
             EncodedFrame::Compressed(vec![u8::try_from(i + 1).map_err(|_| Error::Range)?])
         );
     }
@@ -220,7 +223,7 @@ fn optional_gpu_initialization_failure_leaves_cpu_path() -> Result<()> {
         .pop()
         .ok_or(Error::Range)?
         .wait()?;
-    assert_eq!(result, EncodedFrame::Compressed(vec![9]));
+    assert_eq!(result.frame, EncodedFrame::Compressed(vec![9]));
     assert_eq!(executor.statistics().gpu_failures, 1);
     Ok(())
 }
