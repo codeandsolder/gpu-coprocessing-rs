@@ -1114,7 +1114,7 @@ impl<B: Backend> Device<B> {
     /// only after the selected slot establishes completion. Additional
     /// allocations (including device-only workspace) participate in the
     /// same dependency set. This is useful for codecs and other staged GPU
-    /// workloads without host fence round trips between stages. ReadHost
+    /// workloads without host fence round trips between stages. `ReadHost`
     /// skips the automatic download for native operations that explicitly
     /// populate the host storage. Both readback modes are read-only.
     ///
@@ -1124,7 +1124,7 @@ impl<B: Backend> Device<B> {
     /// native queue may be used. The complete native access set must be
     /// passed in buffers. It must not panic, reenter the lane or retain
     /// handles past completion. External resources must remain live. When
-    /// using ReadHost, the operation must arrange any backend-specific
+    /// using `ReadHost`, the operation must arrange any backend-specific
     /// synchronization required for host visibility before the slot completes.
     ///
     /// # Errors

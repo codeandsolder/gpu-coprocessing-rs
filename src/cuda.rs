@@ -359,6 +359,13 @@ pub struct Launch {
     pub shared_bytes: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostMapping {
+    Unavailable,
+    Discrete,
+    Shared,
+}
+
 /// CUDA device with independently fenced nonblocking native streams.
 pub struct Cuda {
     api: Arc<Api>,
@@ -369,8 +376,7 @@ pub struct Cuda {
     selected: usize,
     stream: Handle,
     event: Handle,
-    shared: bool,
-    host_mapping: bool,
+    host_mapping: HostMapping,
     host_import: bool,
     unified_addressing: bool,
 }
@@ -505,8 +511,11 @@ impl Cuda {
             selected: 0,
             stream: std::ptr::null_mut(),
             event: std::ptr::null_mut(),
-            shared: integrated != 0 && mapping != 0,
-            host_mapping: mapping != 0,
+            host_mapping: match (mapping != 0, integrated != 0) {
+                (false, _) => HostMapping::Unavailable,
+                (true, false) => HostMapping::Discrete,
+                (true, true) => HostMapping::Shared,
+            },
             host_import: host_import != 0,
             unified_addressing: unified_addressing != 0,
         };
@@ -524,7 +533,7 @@ impl Cuda {
     /// Whether host/device allocations may directly share physical memory.
     #[must_use = "Use the returned value or explicitly discard it"]
     pub const fn shared_memory(&self) -> bool {
-        self.shared
+        matches!(self.host_mapping, HostMapping::Shared)
     }
 
     /// Device address of the pinned host storage, not its device-local mirror.
@@ -533,7 +542,7 @@ impl Cuda {
     /// # Errors
     /// Returns Unsupported when mapping is unavailable, or a driver error.
     pub fn mapped_host_address(&self, allocation: &Allocation) -> Result<u64> {
-        if !self.host_mapping {
+        if self.host_mapping == HostMapping::Unavailable {
             return Err(Error::Unsupported);
         }
         let host = Self::pointer(allocation)?;
@@ -637,7 +646,7 @@ impl Cuda {
     const fn reserve(&self, bytes: usize, host_bytes: usize, available: Memory) -> Result<Memory> {
         let cost = Memory {
             host: host_bytes,
-            device: if self.shared && host_bytes != 0 {
+            device: if self.shared_memory() && host_bytes != 0 {
                 0
             } else {
                 bytes
@@ -661,7 +670,7 @@ impl Cuda {
         // On discrete hardware use a separate device allocation.
         unsafe {
             if let Some(h) = &a.host
-                && self.shared
+                && self.shared_memory()
             {
                 check((self.api.mapped_pointer)(
                     &raw mut a.address,
@@ -690,7 +699,7 @@ unsafe impl Backend for Cuda {
         Capabilities {
             backend: "cuda",
             native_queues: self.slots.len(),
-            shared_host_memory: self.shared,
+            shared_host_memory: self.shared_memory(),
             host_import: self.host_import,
             import_alignment: None,
         }
@@ -716,7 +725,7 @@ unsafe impl Backend for Cuda {
                 check((self.api.host_alloc)(
                     &raw mut raw,
                     bytes,
-                    if self.host_mapping {
+                    if self.host_mapping != HostMapping::Unavailable {
                         HOST_DEVICE_MAP
                     } else {
                         0
@@ -747,7 +756,7 @@ unsafe impl Backend for Cuda {
             check((self.api.register)(
                 memory.as_ptr().cast(),
                 memory.allocated_bytes(),
-                if self.host_mapping {
+                if self.host_mapping != HostMapping::Unavailable {
                     HOST_DEVICE_MAP
                 } else {
                     0

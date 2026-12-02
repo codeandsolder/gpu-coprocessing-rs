@@ -128,7 +128,7 @@ impl<B: Backend> HostBatch<B> {
     }
 
     /// Borrow the requested region for host reads.
-    /// Overwrite and ReadHost mappings contain initialized but potentially stale bytes.
+    /// `Overwrite` and `ReadHost` mappings contain initialized but potentially stale bytes.
     ///
     /// # Errors
     /// Returns Range for an invalid region index.

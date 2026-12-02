@@ -57,7 +57,18 @@ For many small frames, `EncodingOutput::Compact` uses two CUDA kernels
 The consumed plain input buffer is reused for compact output, growing only
 if the worst-case encoded extent exceeds its original capacity. Encode-only
 compact arenas also omit the encoded host mirror. Device scratch is reused
-after the codec completes. Select compaction using measured workload performance. The exact Zstd representation is unchanged.
+after the codec completes.
+
+`EncodingOutput::Mapped` uses the same allocations and layout, but the
+copy kernel writes directly to the pinned host mirror of the consumed
+input. The codec returns packed output and DMA-transferred status metadata
+under one completion; there is no second output download. The host sees
+only checked frame slices after the fence. This requires CUDA mapped host
+memory and reports an error if it is unavailable. On discrete GPUs the
+copy kernel uses system-memory stores, which may compete with DMA or
+compute resources. Prefer measured device/workload-specific selection;
+scatter remains the API default. The exact Zstd representation is unchanged.
+See [matched mapped-output measurements](../../docs/experiments/20261202-mapped-output/README.md).
 
 The adapter produces independent standard Zstd frames, not a CAS-specific
 envelope. Wire framing, raw fallback selection, digest, queuing and

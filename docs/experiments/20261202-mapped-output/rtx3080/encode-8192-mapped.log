@@ -1,0 +1,3 @@
+arenas=1 chunk=8192 frames=3072 output=Mapped pinned=25350144 device=259226695
+verified encode: objects=31 frames=2766 stored_bytes=8816187
+peak_in_flight=1
