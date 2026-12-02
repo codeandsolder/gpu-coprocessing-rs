@@ -181,14 +181,29 @@ struct State {
     gpu_dirty: bool,
     review_at: Instant,
     review_depth: usize,
+    review_waiter: Option<usize>,
+    wake: Vec<usize>,
 }
 
 struct Shared {
     state: Mutex<State>,
-    changed: Condvar,
+    changed: Vec<Condvar>,
 }
 
 impl Shared {
+    fn notify(&self, state: &mut State) {
+        if state.closing && state.stats.frames == 0 {
+            for changed in &self.changed {
+                changed.notify_one();
+            }
+            state.wake.clear();
+        } else {
+            for index in state.wake.drain(..) {
+                self.changed[index].notify_one();
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -312,6 +327,10 @@ impl State {
             .unwrap_or_default();
         let ready = policy::add(now, service).unwrap_or(now);
         self.lanes[lane].phase = Phase::Assigned(Assignment { jobs, ready });
+        if self.review_waiter == Some(lane) {
+            self.review_waiter = None;
+        }
+        self.wake.push(lane);
     }
 
     fn gpu_review(&mut self, now: Instant) -> Option<(usize, Vec<usize>)> {
@@ -323,6 +342,11 @@ impl State {
             .collect::<Vec<_>>();
         if idle.is_empty() {
             return None;
+        }
+        // An actual review supersedes any queued timer. Wake its owner only
+        // to invalidate/recompute the old deadline, not every worker.
+        if let Some(waiter) = self.review_waiter.take() {
+            self.wake.push(waiter);
         }
         self.stats.gpu_reviews = self.stats.gpu_reviews.saturating_add(1);
         let projected = self.projected_cpu(now);
@@ -405,6 +429,21 @@ impl State {
                     break;
                 }
             }
+        }
+        self.plan_review();
+    }
+
+    fn plan_review(&mut self) {
+        if self.gpu_dirty
+            && !self.pending.is_empty()
+            && self.review_waiter.is_none()
+            && let Some(index) = self
+                .lanes
+                .iter()
+                .position(|lane| lane.kind == Kind::Gpu && matches!(lane.phase, Phase::Idle))
+        {
+            self.review_waiter = Some(index);
+            self.wake.push(index);
         }
     }
 
@@ -502,8 +541,10 @@ impl Executor {
                 gpu_dirty: false,
                 review_at: Instant::now(),
                 review_depth: 0,
+                review_waiter: None,
+                wake: Vec::with_capacity(workers.len()),
             }),
-            changed: Condvar::new(),
+            changed: (0..workers.len()).map(|_| Condvar::new()).collect(),
         });
         let mut this = Self {
             shared,
@@ -590,8 +631,8 @@ impl Executor {
         // reviews; idle GPU waiters also wake once at the review deadline.
         let grew = state.pending.len() > state.review_depth.saturating_mul(2);
         state.dispatch(now, grew);
+        self.shared.notify(&mut state);
         drop(state);
-        self.shared.changed.notify_all();
         Ok(completions)
     }
 
@@ -604,8 +645,11 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.shared.lock().closing = true;
-        self.shared.changed.notify_all();
+        {
+            let mut state = self.shared.lock();
+            state.closing = true;
+            self.shared.notify(&mut state);
+        }
         // A completion waker can synchronously drop the last executor owner
         // on a worker itself. In that case let all workers drain detached.
         if self
@@ -644,21 +688,23 @@ fn claim(shared: &Shared, index: usize) -> Option<(Vec<Job>, Instant, Kind)> {
         {
             return None;
         }
-        if state.lanes[index].kind == Kind::Gpu && state.gpu_dirty && !state.pending.is_empty() {
+        if state.review_waiter == Some(index) && state.gpu_dirty && !state.pending.is_empty() {
             let wait = state.review_at.saturating_duration_since(now);
             if wait.is_zero() {
+                state.review_waiter = None;
                 state.dispatch(now, false);
-                shared.changed.notify_all();
+                shared.notify(&mut state);
             } else {
-                state = shared
-                    .changed
+                state = shared.changed[index]
                     .wait_timeout(state, wait)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
         } else {
-            state = shared
-                .changed
+            if state.review_waiter == Some(index) {
+                state.review_waiter = None;
+            }
+            state = shared.changed[index]
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
@@ -720,8 +766,8 @@ fn finish(
             state.insert(job);
         }
         state.dispatch(now, true);
+        shared.notify(&mut state);
         drop(state);
-        shared.changed.notify_all();
         return true;
     }
     if kind == Kind::Gpu && result.is_err() {
@@ -756,8 +802,8 @@ fn finish(
     let retired = Instant::now();
     state.mark_retired(&mut deliveries, retired);
     state.mark_retired(&mut abandoned, retired);
+    shared.notify(&mut state);
     drop(state);
-    shared.changed.notify_all();
     publish(deliveries);
     publish(abandoned);
     disable
