@@ -68,14 +68,9 @@ impl Profile {
         elapsed: Duration,
         weight: u32,
     ) -> bool {
-        if self
-            .estimate(frames, frame_bytes)
+        self.estimate(frames, frame_bytes)
             .is_some_and(|service| elapsed > service)
-        {
-            self.observe(frames, frame_bytes, elapsed, weight)
-        } else {
-            false
-        }
+            && self.observe(frames, frame_bytes, elapsed, weight)
     }
 
     pub(super) fn observe(

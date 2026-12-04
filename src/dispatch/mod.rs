@@ -471,7 +471,7 @@ impl State {
     fn assign_cpu(&mut self, lane: usize, now: Instant, service: Duration) {
         self.assign(
             lane,
-            Choice {
+            &Choice {
                 indices: vec![0],
                 service,
                 latest: None,
@@ -481,7 +481,7 @@ impl State {
         );
     }
 
-    fn assign(&mut self, lane: usize, choice: Choice, now: Instant) {
+    fn assign(&mut self, lane: usize, choice: &Choice, now: Instant) {
         // Commit the shared-resource prediction in the same locked state
         // transition as assignment. Keep peak overlap until retirement.
         if let Some(device) = self.lanes[lane].placement.device() {
@@ -614,7 +614,7 @@ impl State {
                 {
                     self.assign_cpu(cpu_lane, now, time);
                 } else {
-                    self.assign(lane, choice, now);
+                    self.assign(lane, &choice, now);
                 }
             } else {
                 review = false;
@@ -1169,7 +1169,7 @@ mod contention_tests {
         });
         s.assign(
             1,
-            Choice {
+            &Choice {
                 indices: vec![0],
                 service: Duration::from_millis(30),
                 latest: Some(now + Duration::from_millis(50)),
