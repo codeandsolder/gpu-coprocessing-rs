@@ -1068,3 +1068,148 @@ fn publish(deliveries: Vec<Delivery>) {
         delivery.sender.send(delivery.result);
     }
 }
+
+#[cfg(test)]
+mod contention_tests {
+    use super::*;
+
+    fn profile(ms: u64) -> Result<Profile> {
+        Profile::new(vec![Sample {
+            frames: 1,
+            frame_bytes: 64,
+            service: Duration::from_millis(ms),
+        }])
+    }
+
+    fn arena(device: usize, shared: &[u64], phase: Phase) -> Result<Lane> {
+        Ok(Lane {
+            placement: Placement::Gpu {
+                device,
+                shared: shared
+                    .iter()
+                    .map(|&ms| profile(ms))
+                    .collect::<Result<_>>()?,
+            },
+            profile: profile(10)?,
+            phase,
+        })
+    }
+
+    fn state(lanes: Vec<Lane>, now: Instant) -> State {
+        State {
+            limits: Limits {
+                bytes: 1024,
+                frames: 16,
+                frame_bytes: 64,
+                history_weight: 2,
+            },
+            lanes,
+            pending: VecDeque::new(),
+            stats: Statistics::default(),
+            closing: false,
+            gpu_dirty: true,
+            review_at: now,
+            review_depth: 0,
+            review_waiter: None,
+            wake: Vec::new(),
+        }
+    }
+
+    fn active(now: Instant, slack: u64) -> Active {
+        Active {
+            started: now,
+            ready: now + Duration::from_millis(10),
+            latest: Some(now + Duration::from_millis(slack)),
+            frames: 1,
+            bytes: 64,
+            parallelism: 1,
+        }
+    }
+
+    #[test]
+    fn same_device_requires_calibration_and_preserves_earlier_slack() -> Result<()> {
+        let now = Instant::now();
+        let mut s = state(
+            vec![
+                arena(0, &[30], Phase::Running(active(now, 20)))?,
+                arena(0, &[30], Phase::Idle)?,
+                arena(1, &[], Phase::Idle)?,
+            ],
+            now,
+        );
+        assert_eq!(s.parallelism(1, now), None);
+        assert_eq!(s.parallelism(2, now), Some(1));
+        s.lanes[0].phase = Phase::Running(active(now, 50));
+        assert_eq!(s.parallelism(1, now), Some(2));
+        s.lanes[0] = arena(0, &[], Phase::Running(active(now, 50)))?;
+        assert_eq!(s.parallelism(1, now), None);
+        Ok(())
+    }
+
+    #[test]
+    fn committing_overlap_preserves_peak_and_separates_learning() -> Result<()> {
+        let now = Instant::now();
+        let mut s = state(
+            vec![
+                arena(0, &[30], Phase::Running(active(now, 50)))?,
+                arena(0, &[30], Phase::Idle)?,
+                arena(0, &[30], Phase::Idle)?,
+            ],
+            now,
+        );
+        let (sender, _completion) = pair();
+        s.insert(Job {
+            request: Request {
+                bytes: vec![0; 64].into_boxed_slice(),
+                deadline: None,
+            },
+            submitted: now,
+            sender,
+            gpu_eligible: true,
+        });
+        s.assign(
+            1,
+            Choice {
+                indices: vec![0],
+                service: Duration::from_millis(30),
+                latest: Some(now + Duration::from_millis(50)),
+                parallelism: 2,
+            },
+            now,
+        );
+        let a = s.lanes[0].active().copied().ok_or(Error::Range)?;
+        assert_eq!(a.parallelism, 2);
+        assert_eq!(a.ready, now + Duration::from_millis(30));
+        assert_eq!(s.parallelism(2, now), None);
+        assert_eq!(s.stats.peak_gpu_parallelism, 2);
+        let lane = &mut s.lanes[0];
+        assert!(!lane.observe(a, Duration::from_millis(15), 2));
+        assert_eq!(lane.estimate(2, 1, 64), Some(Duration::from_millis(30)));
+        assert!(lane.observe(a, Duration::from_millis(50), 2));
+        assert_eq!(lane.estimate(2, 1, 64), Some(Duration::from_millis(40)));
+        assert_eq!(lane.estimate(1, 1, 64), Some(Duration::from_millis(10)));
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_requires_coverage_at_every_level_and_never_predicts_speedup() -> Result<()> {
+        let mut l = arena(0, &[5, 20], Phase::Idle)?;
+        assert_eq!(l.estimate(2, 1, 64), Some(Duration::from_millis(10)));
+        assert_eq!(l.estimate(3, 1, 64), Some(Duration::from_millis(20)));
+        assert_eq!(l.estimate(4, 1, 64), None);
+        assert_eq!(l.estimate(2, 2, 64), None);
+        l.placement = Placement::Gpu {
+            device: 0,
+            shared: vec![
+                Profile::new(vec![Sample {
+                    frames: 1,
+                    frame_bytes: 32,
+                    service: Duration::from_millis(20),
+                }])?,
+                profile(30)?,
+            ],
+        };
+        assert_eq!(l.estimate(3, 1, 64), None);
+        Ok(())
+    }
+}
