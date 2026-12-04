@@ -649,6 +649,7 @@ impl Drop for Executor {
             let mut state = self.shared.lock();
             state.closing = true;
             self.shared.notify(&mut state);
+            drop(state);
         }
         // A completion waker can synchronously drop the last executor owner
         // on a worker itself. In that case let all workers drain detached.
