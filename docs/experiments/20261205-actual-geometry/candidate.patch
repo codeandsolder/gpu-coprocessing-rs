@@ -1,0 +1,55 @@
+diff --git a/crates/nvcomp/src/lib.rs b/crates/nvcomp/src/lib.rs
+index 20a53bb..7ee4c50 100644
+--- a/crates/nvcomp/src/lib.rs
++++ b/crates/nvcomp/src/lib.rs
+@@ -741,0 +742,38 @@ fn fill_descriptors(
++// A reusable arena's maximum need not be the maximum of this particular
++// submission. Query the actual geometry's requirements on the native lane;
++// only use it when the preallocated arena still covers all vendor bounds.
++fn compression_extent(api: &Api, geometry: Geometry, frames: &[Frame]) -> Result<(usize, usize)> {
++    let (maximum, total) = frames
++        .iter()
++        .try_fold((0_usize, 0_usize), |(max, total), frame| {
++            Ok::<_, Error>((
++                max.max(frame.plain),
++                total.checked_add(frame.plain).ok_or(Error::Range)?,
++            ))
++        })?;
++    if maximum == 0 || maximum > geometry.frame_bytes || frames.len() > geometry.frames {
++        return Err(Error::Range);
++    }
++    let original = (geometry.frame_bytes, geometry.encode_scratch);
++    if maximum == geometry.frame_bytes {
++        return Ok(original);
++    }
++    let (mut bound, mut scratch) = (0, 0);
++    // SAFETY: scalar outputs match the pinned vendor ABI; the active CUDA
++    // context is the same context used to query the arena geometry.
++    unsafe {
++        ffi::check(
++            (api.bound)(maximum, COMPRESS, &raw mut bound),
++            "actual encode bound",
++        )?;
++        ffi::check(
++            (api.compress_temp)(frames.len(), maximum, COMPRESS, &raw mut scratch, total),
++            "actual encode workspace",
++        )?;
++    }
++    if bound == 0 || bound > geometry.encoded_bound || scratch > geometry.encode_scratch {
++        return Ok(original);
++    }
++    Ok((maximum, scratch))
++}
++
+@@ -783,0 +822,5 @@ fn submit(
++    let (maximum, encode_scratch) = if direction.decode() {
++        (geometry.frame_bytes, geometry.encode_scratch)
++    } else {
++        compression_extent(api, geometry, &layout_plan.frames)?
++    };
+@@ -793 +836 @@ fn submit(
+-                geometry.frame_bytes,
++                maximum,
+@@ -796 +839 @@ fn submit(
+-                geometry.encode_scratch,
++                encode_scratch,

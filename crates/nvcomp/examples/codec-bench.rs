@@ -252,6 +252,7 @@ struct Config {
     library: PathBuf,
     corpus: PathBuf,
     chunk: usize,
+    arena_chunk: usize,
     capacity: usize,
     slots: usize,
     rounds: usize,
@@ -314,13 +315,31 @@ impl Config {
                 }
             }
         };
-        if chunk == 0 || capacity == 0 || slots == 0 || rounds == 0 || args.next().is_some() {
+        let arena_chunk = args
+            .next()
+            .map(|value| {
+                value
+                    .into_string()
+                    .map_err(|_| Error::Range)?
+                    .parse::<usize>()
+                    .map_err(|_| Error::Range)
+            })
+            .transpose()?
+            .unwrap_or(chunk);
+        if chunk == 0
+            || chunk > arena_chunk
+            || capacity == 0
+            || slots == 0
+            || rounds == 0
+            || args.next().is_some()
+        {
             return Err(Error::Range);
         }
         Ok(Self {
             library,
             corpus,
             chunk,
+            arena_chunk,
             capacity,
             slots,
             rounds,
@@ -352,7 +371,7 @@ fn main() -> Result<()> {
             block_on(codec.batch(
                 &device,
                 config.capacity,
-                config.chunk,
+                config.arena_chunk,
                 config.workload,
                 config.output,
             ))
@@ -360,9 +379,10 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let stats = device.statistics()?.wait()?;
     eprintln!(
-        "arenas={} chunk={} frames={} output={:?} completion={:?} pinned={} device={}",
+        "arenas={} chunk={} arena_chunk={} frames={} output={:?} completion={:?} pinned={} device={}",
         config.slots,
         config.chunk,
+        config.arena_chunk,
         config.capacity,
         config.output,
         config.completion,
