@@ -128,11 +128,25 @@ scatter, compact DMA, or mapped stores using workload/device evidence. Independe
 overlap through the runtime. Both encode and trusted decode expose
 input leases for direct caller IO into pinned/shared memory.
 
+## Independent frame dispatch
+
+The optional application-facing `dispatch::Executor` batches owned plaintext
+frames across unrelated callers using persistent CPU encoders and GPU arenas.
+Its bounded queue accounts for pending and executing input bytes; completions
+return independently in caller submission order with raw bypass and timing.
+Measured per-geometry service profiles and CPU queue projections determine
+admission. Deadlines are best-effort, and failed GPU batches are replayed on
+CPU with original input ownership. Targeted worker notifications and bounded
+review cadence avoid per-frame GPU admission scans. Encoders own and bound
+their scratch/output allocations; callers bound outstanding completed output.
+No codec or storage format dependency is introduced into the generic runtime.
+See [matched admission experiments](experiments/20261202-codec-dispatch/README.md).
+
 ## Development priorities
 
-1. Integrate the optional encode adapter into the sccache process-shared
-   CAS codec executor. Batch across blobs with bounded read-ahead and
-   deadline-aware admission; retain CPU for small/latency-sensitive work.
+1. Integrate the measured, bounded frame dispatcher into the sccache
+   process-shared CAS codec executor; add bounded read-ahead and refine
+   canonical-frame admission with real CAS traces and latency margins.
    Preserve current decoded identity, wire framing and raw-frame bypass.
 2. Keep arbitrary received compressed data on a bounded CPU decoder.
    Develop a portable bounded Vulkan Zstd decoder and validate malformed
