@@ -18,7 +18,7 @@ use reference::Reference;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Barrier,
+    sync::{Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -215,21 +215,38 @@ fn measure_gpu(arenas: &mut [Batch], batches: &[Vec<&[u8]>]) -> Result<Vec<Calib
     if let ([arena], [frames]) = (&mut *arenas, batches) {
         return Ok(vec![measure_encoder(arena, frames)?]);
     }
-    // One barrier per round: no worker can fail before the rendezvous,
-    // and no later barrier can be stranded by an encoder error.
-    let barrier = Barrier::new(arenas.len());
+    // Release every worker together only after all have been created.
+    // If thread creation fails, wake and abort the already-created workers.
+    let gate = (Mutex::new(None), Condvar::new());
     thread::scope(|scope| {
-        let handles = arenas
-            .iter_mut()
-            .zip(batches)
-            .map(|(arena, frames)| {
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    measure_encoder(arena, frames)
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut handles = Vec::with_capacity(arenas.len());
+        let mut failure = None;
+        for (arena, frames) in arenas.iter_mut().zip(batches) {
+            let gate = &gate;
+            match thread::Builder::new().spawn_scoped(scope, move || {
+                let ready = gate.0.lock().map_err(|_| Error::Closed)?;
+                let ready = gate
+                    .1
+                    .wait_while(ready, |ready| ready.is_none())
+                    .map_err(|_| Error::Closed)?;
+                if *ready != Some(true) {
+                    return Err(Error::Closed);
+                }
+                drop(ready);
+                measure_encoder(arena, frames)
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    failure = Some(driver(&error));
+                    break;
+                }
+            }
+        }
+        *gate.0.lock().map_err(|_| Error::Closed)? = Some(failure.is_none());
+        gate.1.notify_all();
+        if let Some(error) = failure {
+            return Err(error);
+        }
         handles
             .into_iter()
             .map(|handle| handle.join().map_err(|_| Error::Closed)?)
