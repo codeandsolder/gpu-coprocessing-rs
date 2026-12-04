@@ -1,0 +1,8 @@
+calibration,kind,frames,frame_bytes,median_ms,p90_ms,process_cpu_ms
+calibration,Cpu,1,8192,0.048572,0.056136,0.049830
+calibration,Gpu,1,8192,2.662590,2.836657,0.390219
+calibration,Gpu,4,8192,3.029481,3.657101,0.492535
+calibration,Gpu,16,8192,3.518460,3.692267,0.426206
+calibration,Gpu,32,8192,3.626263,3.868488,0.420612
+calibration,Gpu,64,8192,4.283339,7.606322,0.713697
+calibration,Gpu,1536,8192,75.959258,78.605117,4.604472
