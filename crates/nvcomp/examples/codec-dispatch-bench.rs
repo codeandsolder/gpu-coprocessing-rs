@@ -9,7 +9,8 @@ use gpu_coprocessing::{
     Device, Error, Memory, Result,
     cuda::{CompletionMode, Cuda},
     dispatch::{
-        self, EncodedFrame, Encoder, Executor, FrameResult, Kind, Profile, Request, Sample, Worker,
+        self, EncodedFrame, Encoder, Executor, FrameResult, Kind, Placement, Profile, Request,
+        Sample, Worker,
     },
 };
 use gpu_coprocessing_nvcomp::{Batch, EncodingOutput, Workload, Zstd};
@@ -106,8 +107,7 @@ impl Config {
             })
             .transpose()?
             .unwrap_or(1);
-        if calibration_parallelism == 0
-            || calibration_parallelism > gpu_workers
+        if calibration_parallelism > gpu_workers
             || [
                 chunk,
                 capacity,
@@ -329,20 +329,30 @@ fn calibrate(
 fn workers(
     config: &Config,
     cpu: &Profile,
-    gpu: Option<(&Profile, &Device<Cuda>, Zstd)>,
+    gpu: Option<(&[Profile], &Device<Cuda>, Zstd)>,
 ) -> Result<Vec<Worker>> {
     let mut workers = (0..config.cpu_workers)
         .map(|_| Worker {
-            kind: Kind::Cpu,
+            placement: Placement::Cpu,
             profile: cpu.clone(),
             factory: Box::new(|| Ok(Box::new(Cpu(Reference::new()?)))),
         })
         .collect::<Vec<_>>();
-    if let Some((profile, device, codec)) = gpu {
-        for _ in 0..config.gpu_workers {
+    if let Some((profiles, device, codec)) = gpu {
+        let (profile, shared) = profiles.split_first().ok_or(Error::Range)?;
+        for index in 0..config.gpu_workers {
             let batch = arena(device, codec, config)?;
             workers.push(Worker {
-                kind: Kind::Gpu,
+                placement: Placement::Gpu {
+                    // Nonzero calibration argument reproduces the former
+                    // independent-arena model for controlled comparison.
+                    device: if config.calibration_parallelism == 0 {
+                        0
+                    } else {
+                        index
+                    },
+                    shared: shared.to_vec(),
+                },
                 profile: profile.clone(),
                 factory: Box::new(move || Ok(Box::new(batch))),
             });
@@ -461,7 +471,7 @@ fn benchmark(
         return Err(Error::Closed);
     }
     println!(
-        "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{}",
+        "{label},{round},{},{raw},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{},{},{}",
         corpus.len(),
         s.wire,
         wall.as_secs_f64(),
@@ -477,7 +487,9 @@ fn benchmark(
         after.peak_batch,
         after.late_frames - before.late_frames,
         after.peak_bytes,
-        after.gpu_reviews - before.gpu_reviews
+        after.gpu_reviews - before.gpu_reviews,
+        after.shared_gpu_batches - before.shared_gpu_batches,
+        after.peak_gpu_parallelism
     );
     Ok(())
 }
@@ -519,18 +531,25 @@ fn main() -> Result<()> {
         };
         Ok(vec![measure_encoder(&mut cpu_encoder, frames)?])
     })?;
-    let mut arenas = (0..config.calibration_parallelism)
-        .map(|_| arena(&device, codec, &config))
-        .collect::<Result<Vec<_>>>()?;
-    let gpu = calibrate(
-        &corpus,
-        &sizes,
-        &counts,
-        Kind::Gpu,
-        config.calibration_parallelism,
-        |batches| measure_gpu(&mut arenas, batches),
-    )?;
-    drop(arenas);
+    let levels = if config.calibration_parallelism == 0 {
+        1..=config.gpu_workers
+    } else {
+        config.calibration_parallelism..=config.calibration_parallelism
+    };
+    let mut gpu = Vec::new();
+    for parallelism in levels {
+        let mut arenas = (0..parallelism)
+            .map(|_| arena(&device, codec, &config))
+            .collect::<Result<Vec<_>>>()?;
+        gpu.push(calibrate(
+            &corpus,
+            &sizes,
+            &counts,
+            Kind::Gpu,
+            parallelism,
+            |batches| measure_gpu(&mut arenas, batches),
+        )?);
+    }
     let frames = config
         .producers
         .checked_mul(config.burst)
@@ -542,7 +561,7 @@ fn main() -> Result<()> {
         history_weight: 8,
     };
     println!(
-        "mode,round,frames,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,latency_p50_ms,latency_p95_ms,latency_p99_ms,dwell_p50_ms,dwell_p95_ms,dwell_p99_ms,gpu_frames,gpu_batches,peak_batch,late_frames,peak_bytes,gpu_reviews"
+        "mode,round,frames,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,latency_p50_ms,latency_p95_ms,latency_p99_ms,dwell_p50_ms,dwell_p95_ms,dwell_p99_ms,gpu_frames,gpu_batches,peak_batch,late_frames,peak_bytes,gpu_reviews,shared_gpu_batches,peak_gpu_parallelism"
     );
     let cpu_only = Executor::new(limits, workers(&config, &cpu, None)?)?;
     let mixed = Executor::new(

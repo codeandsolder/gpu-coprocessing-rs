@@ -1,8 +1,8 @@
 use gpu_coprocessing::{
     Error, Result,
     dispatch::{
-        EncodedFrame, Encoder, Executor, FrameResult, Kind, Limits, Profile, Request, Sample,
-        Worker,
+        EncodedFrame, Encoder, Executor, FrameResult, Kind, Limits, Placement, Profile, Request,
+        Sample, Worker,
     },
 };
 use std::{
@@ -50,7 +50,13 @@ fn worker(
     fail: bool,
 ) -> Result<Worker> {
     Ok(Worker {
-        kind,
+        placement: match kind {
+            Kind::Cpu => Placement::Cpu,
+            Kind::Gpu => Placement::Gpu {
+                device: 0,
+                shared: Vec::new(),
+            },
+        },
         profile: Profile::new(samples)?,
         factory: Box::new(move || Ok(Box::new(Mock { calls, gate, fail }))),
     })
@@ -213,7 +219,10 @@ fn optional_gpu_initialization_failure_leaves_cpu_path() -> Result<()> {
         vec![
             worker(Kind::Cpu, vec![sample(1, 1)], cpu, None, false)?,
             Worker {
-                kind: Kind::Gpu,
+                placement: Placement::Gpu {
+                    device: 0,
+                    shared: Vec::new(),
+                },
                 profile: Profile::new(vec![sample(1, 1)])?,
                 factory: Box::new(|| Err(Error::Unsupported)),
             },

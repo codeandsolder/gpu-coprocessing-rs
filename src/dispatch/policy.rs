@@ -61,6 +61,23 @@ impl Profile {
         &self.0
     }
 
+    pub(super) fn raise(
+        &mut self,
+        frames: usize,
+        frame_bytes: usize,
+        elapsed: Duration,
+        weight: u32,
+    ) -> bool {
+        if self
+            .estimate(frames, frame_bytes)
+            .is_some_and(|service| elapsed > service)
+        {
+            self.observe(frames, frame_bytes, elapsed, weight)
+        } else {
+            false
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         frames: usize,
