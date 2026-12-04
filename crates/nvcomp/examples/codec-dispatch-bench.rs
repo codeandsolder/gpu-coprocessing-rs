@@ -106,7 +106,7 @@ impl Config {
                     .map_err(|_| Error::Range)
             })
             .transpose()?
-            .unwrap_or(1);
+            .unwrap_or(0);
         if calibration_parallelism > gpu_workers
             || [
                 chunk,

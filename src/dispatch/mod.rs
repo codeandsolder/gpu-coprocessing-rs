@@ -156,7 +156,8 @@ pub struct Statistics {
     pub gpu_frames: u64,
     /// Number of successful GPU batches.
     pub gpu_batches: u64,
-    /// Successful batches that overlapped another arena in their domain.
+    /// Successful batches with overlapping admissions in their domain.
+    /// Assignment is included, not just simultaneous native execution.
     pub shared_gpu_batches: u64,
     /// Highest number of simultaneously admitted arenas in one domain.
     pub peak_gpu_parallelism: usize,
@@ -388,11 +389,11 @@ impl State {
     fn gpu_choice(
         &self,
         index: usize,
+        parallelism: usize,
         now: Instant,
         projected: &[Option<Instant>],
     ) -> Option<Choice> {
         let lane = &self.lanes[index];
-        let parallelism = self.parallelism(index, now)?;
         let latest = projected
             .iter()
             .copied()
@@ -549,16 +550,24 @@ impl State {
             self.wake.push(waiter);
         }
         self.stats.gpu_reviews = self.stats.gpu_reviews.saturating_add(1);
-        let projected = self.projected_cpu(now);
-        let choice = idle
+        let eligible = idle
             .iter()
-            .filter_map(|&(i, _)| Some((i, self.gpu_choice(i, now, &projected)?)))
-            .max_by(|(_, a), (_, b)| {
-                a.indices
-                    .len()
-                    .cmp(&b.indices.len())
-                    .then_with(|| b.service.cmp(&a.service))
-            });
+            .filter_map(|&(i, _)| Some((i, self.parallelism(i, now)?)))
+            .collect::<Vec<_>>();
+        let choice = if eligible.is_empty() || !self.pending.iter().any(|job| job.gpu_eligible) {
+            None
+        } else {
+            let projected = self.projected_cpu(now);
+            eligible
+                .into_iter()
+                .filter_map(|(i, n)| Some((i, self.gpu_choice(i, n, now, &projected)?)))
+                .max_by(|(_, a), (_, b)| {
+                    a.indices
+                        .len()
+                        .cmp(&b.indices.len())
+                        .then_with(|| b.service.cmp(&a.service))
+                })
+        };
         if choice.is_none() {
             // CPU retirement normally only shortens its projected queue.
             // Reconsider after new work, GPU retirement, or slower observed
@@ -588,12 +597,14 @@ impl State {
                 .filter(|(_, l)| l.kind() == Kind::Cpu && matches!(l.phase, Phase::Idle))
                 .filter_map(|(i, l)| Some((i, l.profile.estimate(1, size)?)))
                 .min_by_key(|(_, time)| *time);
-            let gpu_single = if review {
+            // The exclusive estimate is a lower bound for all shared
+            // estimates. Only evaluate actual contention when considering
+            // a GPU assignment, not on the common prompt-CPU path.
+            let gpu_single = if review && cpu.is_some() && head.gpu_eligible {
                 self.lanes
                     .iter()
-                    .enumerate()
-                    .filter(|(_, l)| l.kind() == Kind::Gpu && matches!(l.phase, Phase::Idle))
-                    .filter_map(|(i, l)| l.estimate(self.parallelism(i, now)?, 1, size))
+                    .filter(|l| l.kind() == Kind::Gpu && matches!(l.phase, Phase::Idle))
+                    .filter_map(|l| l.profile.estimate(1, size))
                     .min()
             } else {
                 None
