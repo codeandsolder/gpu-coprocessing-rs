@@ -1,0 +1,3 @@
+arenas=2 chunk=65536 arena_chunk=262144 frames=96 output=Mapped completion=Query { initial: 10µs, maximum: 200µs } pinned=50346240 device=845088398
+verified encode: objects=31 frames=361 stored_bytes=7864576
+peak_in_flight=2
