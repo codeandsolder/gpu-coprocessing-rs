@@ -135,12 +135,20 @@ frames across unrelated callers using persistent CPU encoders and GPU arenas.
 Its bounded queue accounts for pending and executing input bytes; completions
 return independently in caller submission order with raw bypass and timing.
 Measured per-geometry service profiles and CPU queue projections determine
-admission. Deadlines are best-effort, and failed GPU batches are replayed on
+admission. `Worker::placement` explicitly identifies CPU workers or GPU
+physical contention domains, with exclusive service and measured profiles
+for every allowed concurrent arena count. Missing calibration prohibits
+overlap. Before admitting overlap, the scheduler reevaluates assigned and
+running work against its original CPU-projected finish and deadline; it
+retains peak overlap through retirement. Shared observations cannot train
+exclusive service or lower the shared calibration using partial overlap.
+Deadlines remain best-effort, and failed GPU batches are replayed only on
 CPU with original input ownership. Targeted worker notifications and bounded
 review cadence avoid per-frame GPU admission scans. Encoders own and bound
 their scratch/output allocations; callers bound outstanding completed output.
 No codec or storage format dependency is introduced into the generic runtime.
-See [matched admission experiments](experiments/20261202-codec-dispatch/README.md).
+See [matched admission experiments](experiments/20261202-codec-dispatch/README.md)
+and [physical-device-aware admission](experiments/20261205-physical-admission/README.md).
 
 ## Development priorities
 
