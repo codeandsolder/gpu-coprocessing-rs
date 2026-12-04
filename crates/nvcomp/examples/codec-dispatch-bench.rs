@@ -18,6 +18,7 @@ use reference::Reference;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Barrier,
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +50,7 @@ struct Config {
     rounds: usize,
     deadline: Option<Duration>,
     completion: CompletionMode,
+    calibration_parallelism: usize,
 }
 
 impl Config {
@@ -93,16 +95,29 @@ impl Config {
             },
             _ => return Err(Error::Range),
         };
-        if [
-            chunk,
-            capacity,
-            cpu_workers,
-            gpu_workers,
-            producers,
-            burst,
-            rounds,
-        ]
-        .contains(&0)
+        let calibration_parallelism = args
+            .next()
+            .map(|value| {
+                value
+                    .into_string()
+                    .map_err(|_| Error::Range)?
+                    .parse::<usize>()
+                    .map_err(|_| Error::Range)
+            })
+            .transpose()?
+            .unwrap_or(1);
+        if calibration_parallelism == 0
+            || calibration_parallelism > gpu_workers
+            || [
+                chunk,
+                capacity,
+                cpu_workers,
+                gpu_workers,
+                producers,
+                burst,
+                rounds,
+            ]
+            .contains(&0)
             || args.next().is_some()
         {
             return Err(Error::Range);
@@ -119,6 +134,7 @@ impl Config {
             rounds,
             deadline,
             completion,
+            calibration_parallelism,
         })
     }
 }
@@ -178,12 +194,56 @@ fn verify(reference: &mut Reference, plain: &[u8], encoded: &[u8]) -> Result<()>
     Ok(())
 }
 
+struct CalibrationRun {
+    output: Vec<Vec<u8>>,
+    elapsed: Duration,
+}
+
+fn measure_encoder(encoder: &mut impl Encoder, frames: &[&[u8]]) -> Result<CalibrationRun> {
+    let start = Instant::now();
+    let output = encoder.encode(frames)?;
+    Ok(CalibrationRun {
+        output,
+        elapsed: start.elapsed(),
+    })
+}
+
+fn measure_gpu(arenas: &mut [Batch], batches: &[Vec<&[u8]>]) -> Result<Vec<CalibrationRun>> {
+    if arenas.len() != batches.len() {
+        return Err(Error::Range);
+    }
+    if let ([arena], [frames]) = (&mut *arenas, batches) {
+        return Ok(vec![measure_encoder(arena, frames)?]);
+    }
+    // One barrier per round: no worker can fail before the rendezvous,
+    // and no later barrier can be stranded by an encoder error.
+    let barrier = Barrier::new(arenas.len());
+    thread::scope(|scope| {
+        let handles = arenas
+            .iter_mut()
+            .zip(batches)
+            .map(|(arena, frames)| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    measure_encoder(arena, frames)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| Error::Closed)?)
+            .collect()
+    })
+}
+
 fn calibrate(
-    encoder: &mut impl Encoder,
     corpus: &[Box<[u8]>],
     sizes: &[usize],
     counts: &[usize],
     kind: Kind,
+    parallelism: usize,
+    mut measure: impl FnMut(&[Vec<&[u8]>]) -> Result<Vec<CalibrationRun>>,
 ) -> Result<Profile> {
     let mut reference = Reference::new()?;
     let mut samples = Vec::new();
@@ -200,32 +260,41 @@ fn calibrate(
             let mut wall = Vec::new();
             let mut cpu = Vec::new();
             for round in 0..10 {
-                let batch = (0..count)
-                    .map(|i| parts[(round * count + i) % parts.len()])
+                let batches = (0..parallelism)
+                    .map(|lane| {
+                        (0..count)
+                            .map(|i| {
+                                parts[((round * parallelism + lane) * count + i) % parts.len()]
+                            })
+                            .collect::<Vec<_>>()
+                    })
                     .collect::<Vec<_>>();
                 let process = cpu_time()?;
-                let start = Instant::now();
-                let output = encoder.encode(&batch)?;
-                let elapsed = start.elapsed();
+                let runs = measure(&batches)?;
                 let process = cpu_time()?.checked_sub(process).ok_or(Error::Range)?;
-                if output.len() != batch.len() {
+                if runs.len() != batches.len() {
                     return Err(Error::Range);
                 }
-                for (plain, encoded) in batch.iter().zip(output) {
-                    verify(&mut reference, plain, &encoded)?;
+                for (frames, run) in batches.iter().zip(runs) {
+                    if run.output.len() != frames.len() {
+                        return Err(Error::Range);
+                    }
+                    for (plain, encoded) in frames.iter().zip(run.output) {
+                        verify(&mut reference, plain, &encoded)?;
+                    }
+                    if round != 0 {
+                        wall.push(run.elapsed);
+                    }
                 }
                 if round != 0 {
-                    wall.push(elapsed);
                     cpu.push(process);
                 }
             }
             let median = quantile(&mut wall, 50)?;
             let p90 = quantile(&mut wall, 90)?;
-            // Avoid an optimistic GPU forecast or pessimistic CPU-only
-            // counterfactual. CPU median and GPU p90 are calibrated separately.
             let service = if kind == Kind::Cpu { median } else { p90 };
             eprintln!(
-                "calibration,{kind:?},{count},{size},{:.6},{:.6},{:.6}",
+                "calibration,{kind:?},{parallelism},{count},{size},{:.6},{:.6},{:.6}",
                 millis(median),
                 millis(p90),
                 millis(quantile(&mut cpu, 50)?)
@@ -425,21 +494,26 @@ fn main() -> Result<()> {
     counts.retain(|&n| n <= config.capacity);
     counts.sort_unstable();
     counts.dedup();
-    eprintln!("calibration,kind,frames,frame_bytes,median_ms,p90_ms,process_cpu_ms");
-    let cpu = calibrate(
-        &mut Cpu(Reference::new()?),
-        &corpus,
-        &sizes,
-        &[1],
-        Kind::Cpu,
-    )?;
+    eprintln!("calibration,kind,parallelism,frames,frame_bytes,median_ms,p90_ms,process_cpu_ms");
+    let mut cpu_encoder = Cpu(Reference::new()?);
+    let cpu = calibrate(&corpus, &sizes, &[1], Kind::Cpu, 1, |batches| {
+        let [frames] = batches else {
+            return Err(Error::Range);
+        };
+        Ok(vec![measure_encoder(&mut cpu_encoder, frames)?])
+    })?;
+    let mut arenas = (0..config.calibration_parallelism)
+        .map(|_| arena(&device, codec, &config))
+        .collect::<Result<Vec<_>>>()?;
     let gpu = calibrate(
-        &mut arena(&device, codec, &config)?,
         &corpus,
         &sizes,
         &counts,
         Kind::Gpu,
+        config.calibration_parallelism,
+        |batches| measure_gpu(&mut arenas, batches),
     )?;
+    drop(arenas);
     let frames = config
         .producers
         .checked_mul(config.burst)
