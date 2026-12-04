@@ -739,44 +739,6 @@ fn fill_descriptors(
     Ok(())
 }
 
-// A reusable arena's maximum need not be the maximum of this particular
-// submission. Query the actual geometry's requirements on the native lane;
-// only use it when the preallocated arena still covers all vendor bounds.
-fn compression_extent(api: &Api, geometry: Geometry, frames: &[Frame]) -> Result<(usize, usize)> {
-    let (maximum, total) = frames
-        .iter()
-        .try_fold((0_usize, 0_usize), |(max, total), frame| {
-            Ok::<_, Error>((
-                max.max(frame.plain),
-                total.checked_add(frame.plain).ok_or(Error::Range)?,
-            ))
-        })?;
-    if maximum == 0 || maximum > geometry.frame_bytes || frames.len() > geometry.frames {
-        return Err(Error::Range);
-    }
-    let original = (geometry.frame_bytes, geometry.encode_scratch);
-    if maximum == geometry.frame_bytes {
-        return Ok(original);
-    }
-    let (mut bound, mut scratch) = (0, 0);
-    // SAFETY: scalar outputs match the pinned vendor ABI; the active CUDA
-    // context is the same context used to query the arena geometry.
-    unsafe {
-        ffi::check(
-            (api.bound)(maximum, COMPRESS, &raw mut bound),
-            "actual encode bound",
-        )?;
-        ffi::check(
-            (api.compress_temp)(frames.len(), maximum, COMPRESS, &raw mut scratch, total),
-            "actual encode workspace",
-        )?;
-    }
-    if bound == 0 || bound > geometry.encoded_bound || scratch > geometry.encode_scratch {
-        return Ok(original);
-    }
-    Ok((maximum, scratch))
-}
-
 fn submit(
     cuda: &mut Cuda,
     buffers: &[&Allocation],
@@ -819,11 +781,6 @@ fn submit(
     let encoded_sizes = pointer(metadata, layout.encoded_sizes)?;
     let statuses = pointer(metadata, layout.statuses)?;
     let temp = pointer(scratch, 0)?;
-    let (maximum, encode_scratch) = if direction.decode() {
-        (geometry.frame_bytes, geometry.encode_scratch)
-    } else {
-        compression_extent(api, geometry, &layout_plan.frames)?
-    };
     // SAFETY: nvCOMP's versioned options and device pointer arrays match the
     // checked layout, each frame fits the queried maximum and alignment,
     // scratch is at least the queried amount, and the selected stream is live.
@@ -833,10 +790,10 @@ fn submit(
             Direction::Encode => (api.compress)(
                 plain_ptrs,
                 plain_sizes,
-                maximum,
+                geometry.frame_bytes,
                 layout.count,
                 temp,
-                encode_scratch,
+                geometry.encode_scratch,
                 encoded_ptrs,
                 encoded_sizes,
                 COMPRESS,
