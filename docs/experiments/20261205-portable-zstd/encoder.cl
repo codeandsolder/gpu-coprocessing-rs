@@ -36,7 +36,18 @@ inline uint local_load4(__local const uint *words,uint pos){
 #define MATCH_LOAD(p) load4(src,p)
 #define MATCH_BYTE(p) src[p]
 #endif
-inline uint key(uint v) { return (v * 2654435761u) >> (32u-HASH_BITS); }
+inline uint key(uint v) {
+#ifdef TWO_HASHES
+    return (v * 2654435761u) >> (33u-HASH_BITS);
+#else
+    return (v * 2654435761u) >> (32u-HASH_BITS);
+#endif
+}
+#ifdef TWO_HASHES
+inline uint key2(uint v) {
+    return HASH_SIZE/2u+((rotate(v,13u)*2246822519u)>>(33u-HASH_BITS));
+}
+#endif
 
 __kernel void match_parse(__global const uchar *input, __global const uint *sizes,
                          __global uint2 *seqs, __global uint *counts,
@@ -60,6 +71,9 @@ __kernel void match_parse(__global const uchar *input, __global const uint *size
         // Long repeated runs need only their first occurrence in the table.
         if(p>=stride && MATCH_LOAD(p-stride)==v) continue;
         atomic_min((volatile __local uint*)&heads[key(v)],p);
+#ifdef TWO_HASHES
+        atomic_min((volatile __local uint*)&heads[key2(v)],p);
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if(lane>=PARTS) return;
@@ -75,6 +89,10 @@ __kernel void match_parse(__global const uchar *input, __global const uint *size
         else {
             uint candidate=heads[key(v)];
             if(candidate<at && MATCH_LOAD(candidate)==v) prev=candidate;
+#ifdef TWO_HASHES
+            candidate=heads[key2(v)];
+            if(candidate<at && MATCH_LOAD(candidate)==v && (prev==0xffffffffu||candidate>prev))prev=candidate;
+#endif
         }
         if(prev==0xffffffffu){at++;continue;}
         uint len=4;
@@ -108,6 +126,9 @@ __kernel void find_candidates(__global const uchar *input, __global const uint *
         // Long repeated runs need only their first occurrence in the table.
         if(p>=stride && MATCH_LOAD(p-stride)==v) continue;
         atomic_min((volatile __local uint*)&heads[key(v)],p);
+#ifdef TWO_HASHES
+        atomic_min((volatile __local uint*)&heads[key2(v)],p);
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     __global ushort *out=candidates+block*BLOCK;
@@ -120,6 +141,10 @@ __kernel void find_candidates(__global const uchar *input, __global const uint *
         else {
             uint candidate=heads[key(v)];
             if(candidate<at && MATCH_LOAD(candidate)==v) prev=candidate;
+#ifdef TWO_HASHES
+            candidate=heads[key2(v)];
+            if(candidate<at && MATCH_LOAD(candidate)==v && (prev==0xffffffffu||candidate>prev))prev=candidate;
+#endif
         }
         out[at]=(ushort)(prev==0xffffffffu?0u:at-prev);
     }
@@ -201,7 +226,10 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
     uint f=b/OUT_BLOCKS, begin=(b%OUT_BLOCKS)*SEG;
     uint n=min(SEG,sizes[f]>begin?sizes[f]-begin:0u);
     uint matches=counts[b];
-    if(n==0||matches==0){block_sizes[b]=0;return;}
+    if(n==0){block_sizes[b]=0;return;}
+#ifndef STATIC_HUF
+    if(matches==0){block_sizes[b]=0;return;}
+#endif
     uint first=(b%PARTS)*SEG;
     __global const uchar *src=input+f*FRAME+begin-first;
     __global uchar *dst=encoded+b*SLOT;
@@ -209,14 +237,63 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
     uint matched=0;
     for(uint i=0;i<matches;i++)matched+=q[i*PARTS].x>>16;
     uint literals=n-matched;
-    uint op=lit_header(dst,literals), prev_end=first;
+    uint op=0,flag=0;
+#ifdef STATIC_HUF
+    uint litbits=1,prev=first;
     for(uint i=0;i<matches;i++){
         uint v=q[i*PARTS].x,at=v&65535u;
-        for(uint k=prev_end;k<at;k++)dst[op++]=src[k];
-        prev_end=at+(v>>16);
+        for(uint k=prev;k<at;k++)litbits+=HUF_BITS[src[k]];
+        prev=at+(v>>16);
     }
-    for(uint k=prev_end;k<first+n;k++)dst[op++]=src[k];
+    for(uint k=prev;k<first+n;k++)litbits+=HUF_BITS[src[k]];
+    uint hbytes=(litbits+7)/8;
+#ifndef REUSE_HUF
+    hbytes+=HUF_TREE_SIZE;
+#endif
+    uint raw_header=literals<=31?1u:literals<=4095?2u:3u;
+    if(literals<1024 && hbytes+HUF_TREE_SIZE<1024 && hbytes+3<literals+raw_header){
+#ifdef REUSE_HUF
+        putle(dst,3u|(literals<<4)|(hbytes<<14),3);
+        flag=0x80000000u;
+        op=3;
+#else
+        putle(dst,2u|(literals<<4)|(hbytes<<14),3);
+        op=3;
+        for(uint i=0;i<HUF_TREE_SIZE;i++)dst[op++]=HUF_TREE[i];
+#endif
+        uint acc=0,used=0,tail=first+n;
+        for(int i=(int)matches-1;i>=0;i--){
+            uint v=q[(uint)i*PARTS].x,at=v&65535u,end=at+(v>>16);
+            while(tail>end){
+                uchar x=src[--tail];
+                putbits(dst,&op,&acc,&used,HUF_CODE[x],HUF_BITS[x]);
+            }
+            tail=at;
+        }
+        while(tail>first){
+            uchar x=src[--tail];
+            putbits(dst,&op,&acc,&used,HUF_CODE[x],HUF_BITS[x]);
+        }
+        putbits(dst,&op,&acc,&used,1,1);
+        if(used)dst[op++]=(uchar)acc;
+    }
+#endif
+    if(op==0){
+        op=lit_header(dst,literals);
+        uint prev_end=first;
+        for(uint i=0;i<matches;i++){
+            uint v=q[i*PARTS].x,at=v&65535u;
+            for(uint k=prev_end;k<at;k++)dst[op++]=src[k];
+            prev_end=at+(v>>16);
+        }
+        for(uint k=prev_end;k<first+n;k++)dst[op++]=src[k];
+    }
     op+=seq_header(dst+op,matches);
+    if(matches==0){block_sizes[b]=op<n?(op|flag):0;
+#ifdef REUSE_HUF
+        if(flag&&op+HUF_TREE_SIZE>min(sizes[f],131072u))block_sizes[b]=0;
+#endif
+        return;}
     dst[op++]=0;
     uint stll=0,stof=0,stml=0,acc=0,used=0;
     for(int i=(int)matches-1;i>=0;i--){
@@ -239,8 +316,49 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
     putbits(dst,&op,&acc,&used,stml,6);putbits(dst,&op,&acc,&used,stof,5);
     putbits(dst,&op,&acc,&used,stll,6);putbits(dst,&op,&acc,&used,1,1);
     if(used)dst[op++]=(uchar)acc;
-    block_sizes[b]=op<n?op:0;
+    block_sizes[b]=op<n?(op|flag):0;
+#ifdef REUSE_HUF
+        if(flag&&op+HUF_TREE_SIZE>min(sizes[f],131072u))block_sizes[b]=0;
+#endif
 }
+
+#ifdef REUSE_HUF
+// Install the fixed tree exactly once, in the first compressed literal
+// block. Following blocks retain their treeless literal headers. Raw
+// blocks and predefined FSE sequences do not change the Huffman table.
+__kernel void install_tree(__global const uint *sizes,
+                           __global uint *block_sizes,__global uchar *encoded){
+    uint f=get_group_id(0),lane=get_local_id(0),width=get_local_size(0);
+    uint n=sizes[f],blocks=(n+SEG-1)/SEG;
+    __global uint *bs=block_sizes+f*OUT_BLOCKS;
+    __local uint earliest[128];
+    uint first=0xffffffffu;
+    for(uint i=lane;i<blocks;i+=width)
+        if(bs[i]&0x80000000u){first=i;break;}
+    earliest[lane]=first;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=width/2;step;step/=2){
+        if(lane<step)earliest[lane]=min(earliest[lane],earliest[lane+step]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    first=earliest[0];
+    for(uint i=lane;i<blocks;i+=width)bs[i]&=0x7fffffffu;
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if(lane==0&&first!=0xffffffffu){
+        uint c=bs[first];
+        // Short single-segment frames cannot hold a block larger than the
+        // frame's declared window. In this case there is no later block.
+        if(c+HUF_TREE_SIZE>min(n,131072u)){bs[first]=0;return;}
+        __global uchar *dst=encoded+(f*OUT_BLOCKS+first)*SLOT;
+        uint h=(uint)dst[0]|((uint)dst[1]<<8)|((uint)dst[2]<<16);
+        // HUF candidates leave enough space for the tree in their slot.
+        for(uint i=c;i>3;i--)dst[i-1+HUF_TREE_SIZE]=dst[i-1];
+        for(uint i=0;i<HUF_TREE_SIZE;i++)dst[3+i]=HUF_TREE[i];
+        putle(dst,((h&~3u)|2u)+(HUF_TREE_SIZE<<14),3);
+        bs[first]=c+HUF_TREE_SIZE;
+    }
+}
+#endif
 
 // Independent frame sizes in parallel; the serial prefix now walks only
 // frame metadata, rather than every compressed block in the batch.
