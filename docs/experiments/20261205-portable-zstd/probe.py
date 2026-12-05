@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -25,14 +25,18 @@ class Encoder:
         self.blocks_per_frame=CHUNK//segment
         self.slot=2*segment+32
         self.split=split
+        self.predecessor=predecessor
+        self.pred_separate=pred_separate
+        self.host_mode=host_mode
         self.parallel_layout=parallel_layout
         self.reuse_huf=reuse_huf
         self.adaptive_huffman=adaptive_huffman
         self.adaptive_fse=adaptive_fse
         self.r=Runtime(profile)
         r=self.r
-        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+("#define ADAPT_FSE\n" if adaptive_fse else "")+((f"#define ORDERED_BUCKETS {ordered_buckets}u\n") if ordered_buckets else "")+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
+        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+("#define ADAPT_FSE\n" if adaptive_fse else "")+((f"#define ORDERED_BUCKETS {ordered_buckets}u\n") if ordered_buckets else "")+((f"#define PREDECESSOR\n#define PRED_BITS {pred_bits}u\n#define PRED_LIMIT {pred_limit}u\n"+("#define PRED_LOCAL\n" if pred_local else "")+("#define PRED_TAGGED\n" if pred_tagged else "")+(f"#define PRED_SORT {pred_sort}u\n" if pred_sort else "")) if predecessor else "")+((f"#define TEMPORAL {temporal}u\n") if temporal else "")+(("#define PRED_SEPARATE\n"+("#define PRED_BUCKET_ORDER\n" if pred_separate==2 else "")) if pred_separate else "")+("#define PRED_VECTOR\n" if pred_vector else "")+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
         source=source.replace('#include "adaptive_fse.cl"',Path(__file__).with_name("adaptive_fse.cl").read_text())
+        source=source.replace('#include "predecessor.cl"',Path(__file__).with_name("predecessor.cl").read_text())
         p=r.program(source)
         self.match=r.kernel(p,"match_parse")
         self.emit=r.kernel(p,"emit_blocks")
@@ -49,32 +53,50 @@ class Encoder:
             self.choices=r.buffer(capacity*4)
         if reuse_huf:self.install=r.kernel(p,"install_tree")
         if split:
-            self.find=r.kernel(p,"find_candidates")
+            self.find=r.kernel(p,"find_temporal" if temporal else "build_predecessors" if pred_separate else "find_predecessors" if predecessor else "find_candidates")
+            if predecessor:self.index=r.buffer(4 if pred_local or temporal else capacity*CHUNK*4)
+            if pred_separate:
+                self.query=r.kernel(p,"query_predecessors")
+                self.ends=r.buffer(capacity*self.history_blocks*(1<<pred_bits)*4)
             self.parse=r.kernel(p,"parse_candidates")
             self.candidates=r.buffer(capacity*CHUNK*2)
         self.layout=r.kernel(p,"layout_frames")
         self.measure=r.kernel(p,"measure_frames")
         self.prefix=r.kernel(p,"prefix_frames")
         self.pack=r.kernel(p,"pack_frames")
-        self.input=r.buffer(capacity*CHUNK)
+        self.input=r.buffer(capacity*CHUNK,flags=17 if host_mode==2 else 1)
         self.sizes=r.buffer(capacity*4)
         self.seq=r.buffer(capacity*CHUNK*2)
         self.counts=r.buffer(capacity*self.blocks_per_frame*4)
         self.encoded=r.buffer(capacity*self.blocks_per_frame*self.slot)
         self.blocks=r.buffer(capacity*self.blocks_per_frame*4)
-        self.output=r.buffer(capacity*(CHUNK+3*self.blocks_per_frame+64))
+        self.output=r.buffer(capacity*(CHUNK+3*self.blocks_per_frame+64),flags=17 if host_mode==2 else 1)
         self.meta=r.buffer(capacity*8)
         self.hmeta=(U*(capacity*2))()
-        self.output_host=C.create_string_buffer(capacity*(CHUNK+3*self.blocks_per_frame+64))
+        self.output_capacity=capacity*(CHUNK+3*self.blocks_per_frame+64)
+        self.output_host=None if host_mode==2 else C.create_string_buffer(self.output_capacity)
 
     def encode(self,frames):
         r=self.r
         count=len(frames)
         sizes=(U*count)(*map(len,frames))
-        r.put(self.input,b"".join(v.ljust(CHUNK,b"\0") for v in frames))
+        assert 0<count<=self.capacity and all(0<len(v)<=CHUNK for v in frames)
+        if self.host_mode==2:
+            mapped=r.map(self.input,count*CHUNK,4)
+            try:
+                for i,v in enumerate(frames):
+                    C.memmove(mapped+i*CHUNK,v,len(v))
+                    if len(v)<CHUNK:C.memset(mapped+i*CHUNK+len(v),0,CHUNK-len(v))
+            finally:r.unmap(self.input,mapped)
+        else:
+            r.put(self.input,b"".join(v.ljust(CHUNK,b"\0") for v in frames))
         r.put(self.sizes,sizes,C.sizeof(sizes))
         if self.split:
-            r.run(self.find,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.candidates),U(self.stride))
+            index_args=(P(self.index),) if self.predecessor else ()
+            end_args=(P(self.ends),) if self.pred_separate else ()
+            r.run(self.find,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.candidates),*index_args,U(self.stride),*end_args)
+            if self.pred_separate:
+                r.run(self.query,(count*CHUNK+127)//128,128,P(self.input),P(self.sizes),P(self.candidates),P(self.index),P(self.ends),U(count*CHUNK))
             r.run(self.parse,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.candidates),P(self.seq),P(self.counts),U(count*self.blocks_per_frame))
         else:
             r.run(self.match,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.seq),P(self.counts),U(self.stride))
@@ -97,15 +119,22 @@ class Encoder:
         r.run(self.pack,count,128,P(self.input),P(self.sizes),P(self.encoded),P(self.blocks),P(self.output),P(self.meta))
         r.get(self.meta,self.hmeta,count*8)
         total=max(self.hmeta[2*i]+self.hmeta[2*i+1] for i in range(count))
-        assert total<=len(self.output_host)
-        r.get(self.output,self.output_host,total)
-        if r.profile:r.collect_profile()
-        raw=C.string_at(self.output_host,total)
+        assert total<=self.output_capacity
         out=[]
-        for i in range(count):
-            base,n=self.hmeta[2*i:2*i+2]
-            assert base+n<=total and n
-            out.append(raw[base:base+n])
+        if self.host_mode==2:
+            address=r.map(self.output,total,1)
+        else:
+            r.get(self.output,self.output_host,total)
+            address=C.addressof(self.output_host)
+        try:
+            if r.profile:r.collect_profile()
+            raw=C.string_at(address,total) if self.host_mode==0 else None
+            for i in range(count):
+                base,n=self.hmeta[2*i:2*i+2]
+                assert base+n<=total and n
+                out.append(raw[base:base+n] if raw is not None else C.string_at(address+base,n))
+        finally:
+            if self.host_mode==2:r.unmap(self.output,address)
         return out
 
     def close(self):
@@ -158,19 +187,42 @@ def main():
     p.add_argument("--hash-probes",type=int,choices=(1,2,4,8,16),default=8)
     p.add_argument("--adaptive-fse",action="store_true")
     p.add_argument("--ordered-buckets",type=int,choices=(0,1,2,4,8),default=0)
+    p.add_argument("--predecessor",action="store_true")
+    p.add_argument("--pred-bits",type=int,choices=(9,10,11,12,13,14),default=11)
+    p.add_argument("--pred-limit",type=int,choices=(16,32,64,128,256),default=64)
+    p.add_argument("--pred-local",action="store_true")
+    p.add_argument("--pred-sort",type=int,choices=(0,8,16,32,64,128),default=0)
+    p.add_argument("--pred-tagged",action="store_true")
+    p.add_argument("--temporal",type=int,choices=(0,2,4,8,16),default=0)
+    p.add_argument("--pred-separate",type=int,choices=(0,1,2),default=0)
+    p.add_argument("--pred-vector",action="store_true")
+    p.add_argument("--host-mode",type=int,choices=(0,1,2),default=0)
     p.add_argument("--rounds",type=int,default=5)
     p.add_argument("--verify-only",action="store_true")
     args=p.parse_args()
     if args.long_hash or args.position_banks>1 or args.ordered_buckets:args.open_hash=True
     assert not (args.ordered_buckets and (args.position_banks>1 or args.long_hash))
     assert not (args.split and (args.long_hash or args.recent_match))
+    if args.temporal:
+        args.predecessor=True
+        assert 8*(1<<args.pred_bits)+(args.history if args.local else 0)<=65536
+    if args.pred_vector:assert args.pred_separate
+    if args.pred_separate:
+        assert args.stride==1 and not (args.pred_local or args.temporal or args.pred_sort)
+        args.predecessor=True
+    if args.predecessor:args.split=True
+    if args.pred_sort:assert args.predecessor and args.stride==1
+    if args.pred_local:assert args.predecessor and args.history*(4 if args.pred_sort or args.pred_tagged else 2)+(args.history if args.local else 0)+4*(1<<args.pred_bits)<=65536
     if args.adaptive_fse:args.repeat_offsets=True
     if args.adaptive_huffman:args.reuse_huf=True
     if args.reuse_huf:args.huffman=True
     assert 0<args.capacity<=512 and args.stride in (1,2,4,8) and args.segment in (256,512,1024,2048,4096)
-    assert args.history in (8192,16384,32768) and args.history//args.segment<=128 and args.history%args.segment==0
+    assert args.history in (4096,8192,16384,32768,65536) and args.history//args.segment<=128 and args.history%args.segment==0
+    assert args.history<=32768 or args.pred_separate
+    if args.predecessor and not args.temporal:
+        assert 4*(1<<args.pred_bits)+(args.history if args.local else 0)+(args.history*(4 if args.pred_sort or args.pred_tagged else 2) if args.pred_local else 0)<=65536
     assert 10<=args.hash_bits<=13 and ((1<<args.hash_bits)*(6 if args.long_hash else 4)+(args.history if args.local else 0)<=65536)
-    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes,args.repeat_offsets,args.open_hash,args.adaptive_huffman,args.long_hash,args.recent_match,args.position_banks,args.hash_probes,args.adaptive_fse,ordered_buckets=args.ordered_buckets)
+    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes,args.repeat_offsets,args.open_hash,args.adaptive_huffman,args.long_hash,args.recent_match,args.position_banks,args.hash_probes,args.adaptive_fse,ordered_buckets=args.ordered_buckets,predecessor=args.predecessor,pred_bits=args.pred_bits,pred_limit=args.pred_limit,pred_local=args.pred_local,pred_sort=args.pred_sort,pred_tagged=args.pred_tagged,temporal=args.temporal,pred_separate=args.pred_separate,pred_vector=args.pred_vector,host_mode=args.host_mode)
     try:
         frames=list(cases())
         for i in range(0,len(frames),args.capacity):
@@ -191,7 +243,7 @@ def main():
             return out
         def gpu():
             return [f for batch in batches for f in encoder.encode(batch)]
-        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,adaptive_fse,ordered_buckets,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
+        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,adaptive_fse,ordered_buckets,predecessor,pred_bits,pred_limit,pred_local,pred_sort,pred_tagged,temporal,pred_separate,pred_vector,host_mode,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
         for rnd in range(-1,args.rounds):
             for mode,fn in ([("cpu",cpu),("gpu",gpu)] if rnd%2==0 else [("gpu",gpu),("cpu",cpu)]):
                 t=time.perf_counter();c=time.process_time()
@@ -199,7 +251,7 @@ def main():
                 wall=(time.perf_counter()-t)*1000;cpu_ms=(time.process_time()-c)*1000
                 verify(frames,result)
                 stored=sum(min(len(v),len(f))+8 for v,f in zip(frames,result))+32*len(paths)
-                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{int(args.repeat_offsets)},{int(args.open_hash)},{int(args.adaptive_huffman)},{int(args.long_hash)},{int(args.recent_match)},{args.position_banks},{args.hash_probes},{int(args.adaptive_fse)},{args.ordered_buckets},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
+                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{int(args.repeat_offsets)},{int(args.open_hash)},{int(args.adaptive_huffman)},{int(args.long_hash)},{int(args.recent_match)},{args.position_banks},{args.hash_probes},{int(args.adaptive_fse)},{args.ordered_buckets},{int(args.predecessor)},{args.pred_bits},{args.pred_limit},{int(args.pred_local)},{args.pred_sort},{int(args.pred_tagged)},{args.temporal},{args.pred_separate},{int(args.pred_vector)},{args.host_mode},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
     finally:
         encoder.close()
 if __name__=="__main__":main()

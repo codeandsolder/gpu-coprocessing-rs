@@ -1,0 +1,8 @@
+verified 212 boundary and randomized frames
+mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,adaptive_fse,ordered_buckets,predecessor,pred_bits,pred_limit,pred_local,pred_sort,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms
+cpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,0,25165824,113,9450810,52.850480,52.697747
+gpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,0,25165824,113,11993851,628.712539,17.169563
+gpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,1,25165824,113,11993843,568.819215,16.778707
+cpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,1,25165824,113,9450810,48.529264,48.448238
+cpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,2,25165824,113,9450810,48.888464,48.772917
+gpu,64,1,256,8192,13,1,1,1,1,1,0,1,0,1,0,0,1,8,1,0,1,11,64,1,32,2,25165824,113,11993845,564.212979,14.820024

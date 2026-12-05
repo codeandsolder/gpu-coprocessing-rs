@@ -316,6 +316,8 @@ __kernel void find_candidates(__global const uchar *input, __global const uint *
     }
 }
 
+#include "predecessor.cl"
+
 __kernel void parse_candidates(__global const uchar *input,__global const uint *sizes,
                                __global const ushort *candidates,
                                __global uint2 *seqs,__global uint *counts,

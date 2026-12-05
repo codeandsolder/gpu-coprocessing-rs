@@ -168,3 +168,106 @@ profile. The 512 B profile improves ratio further but regresses paired
 throughput. Preserve research configurations; do not enable by default.
 Next optimization should target parallel exact-predecessor search and
 local-memory occupancy, not further entropy overhead reduction alone.
+
+## 2026-12-05 — compact predecessor index, longer history and mapped host buffers
+
+The new predecessor.cl provides a compact bucket index: count per bucket,
+exclusive Blelloch scan, scatter tagged positions, bounded exact-match
+lookup. This avoids collision-resolution retries during insertion.
+The fused version can keep positions in LDS; a separate build/query
+version reduces LDS occupancy and can query in bucket order, so
+neighboring lanes often read the same index cache lines. Small buckets
+can optionally be sorted once, or queried with vectorized tag tests.
+Every returned distance points backward and is checked against the
+actual four-byte word. Runs of immediately repeated words are suppressed
+in the index; explicit nearby matches handle them. Dense buckets are
+sampled under a bounded budget. Consequently this is not an exhaustive
+nearest-predecessor search. Scatter ordering is nondeterministic.
+
+A temporal min/max hash alternative and smaller 4/8 KiB local domains
+were tested. The temporal variant sacrifices ratio; fused compact
+and serial per-bucket sorting are slower than separated lookup.
+64 KiB domains fit the existing 16-bit position/distance representation
+and use global input, keeping independent 256 KiB standard Zstd frames.
+No change to the wire format or CPU decoder.
+
+Same 33 SHA-256 verified toolchain prefixes, 25,165,824 B, 113 frames,
+212 synthetic boundary cases independently round-tripped per profile.
+Results include raw CSV from the exploratory sweep and two matched
+five-round sweeps. Native OpenCL timestamps are collected after the
+normal blocking output fence. All measured frames independently
+verified with libzstd.
+
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite predecessor --rounds 5
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite host --rounds 5
+    uv run --no-project --python /usr/bin/python3 verify_predecessor.py CORPUS
+
+First matched sweep:
+
+| Profile | MB/s | Stored bytes | Process CPU ms |
+|---|---:|---:|---:|
+| Previous four-probe | 164.6 | 12624507 | 17.42 |
+| Bucket-ordered, 4096 buckets, limit 64 | 156.3 | 11627984 | 16.89 |
+| Bucket-ordered, 2048 buckets, limit 16 | 179.0 | 11867705 | 16.49 |
+| Bucket-ordered, 4096 buckets, vector | 161.8 | 11627487 | 16.40 |
+| Bucket-ordered, 4096 buckets, 512 B entropy | 152.9 | 11189069 | 16.77 |
+
+The limit-16 profile native median stages are 27.74 ms index build,
+34.66 ms query, 20.89 ms greedy parse, 3.10 ms adaptive FSE build,
+17.95 ms entropy emission. Previous four-probe search alone was 73.16
+ms plus 20.88 ms parse. Vector tag testing gives only a modest gain.
+
+Second matched sweep, after consolidating duplicate construction code:
+
+| Profile | MB/s | Stored bytes | Process CPU ms |
+|---|---:|---:|---:|
+| Previous four-probe | 109.7 | 12624505 | 18.30 |
+| 16 KiB, 2048 buckets, limit 16 | 149.7 | 11868232 | 17.27 |
+| Same, direct host output copy | 137.9 | 11868015 | 16.07 |
+| Same, mapped host input/output | 115.5 | 11867457 | 15.37 |
+| 64 KiB, 8192 buckets, limit 64, 512 B entropy | 122.3 | 10651603 | 17.30 |
+| 64 KiB, 8192 buckets, limit 64, 1024 B entropy | 106.8 | 10427018 | 16.82 |
+
+16 KiB profile improves paired throughput in both sweeps (8.7% and
+36.5%) and stored bytes by ~6%. 64 KiB/1024 B profile is 10.3%
+larger than CPU Zstd1 (9,450,810 B) and 27.4% smaller than the initial
+14,372,563 B research encoder. Mapped CL_MEM_ALLOC_HOST_PTR buffers
+avoid the joined input staging and whole-output intermediate copy,
+but reduce wall throughput in this sweep; do not make default.
+These are different fleet loads, not a single controlled-clock test.
+The separated index reserves additional memory per 16 KiB input
+domain: 4 bytes per input byte for the global tagged index and
+0.5 bytes per input byte for 2048 bucket-end counters (72 MiB at
+64 frames), above existing candidate and sequence arenas.
+
+Mixed test: 201,326,592 B, one CPU worker, fixed nominal 10% iGPU
+assignment (19,918,104 B), five alternating rounds per profile, verified.
+
+| Profile | CPU-only MB/s | Mixed MB/s | CPU ms only/mixed | Stored MB only/mixed |
+|---|---:|---:|---:|---:|
+| Previous four-probe | 419.0 | 356.4 | 457.2 / 546.8 | 75.598 / 78.012 |
+| 16 KiB | 417.4 | 506.8 | 477.4 / 405.3 | 75.598 / 77.428 |
+| 64 KiB, 512 B | 390.5 | 367.6 | 510.5 / 543.3 | 75.598 / 76.524 |
+| 64 KiB, 1024 B | 294.6 | 357.1 | 603.0 / 530.5 | 75.598 / 76.352 |
+
+16 KiB paired +21.4% throughput, -15.1% CPU time, +2.4% stored.
+64 KiB/1024 B paired +21.2% throughput, -12.0% CPU time, +1.0%
+stored. 64 KiB/512 B regresses. Host load varies, so these are
+conditional gains, not reliable cross-profile speed comparisons.
+
+Candidate verification reads the index after encoding 36 chosen
+synthetic/adversarial and real frames for each of four profiles.
+15,449,690 valid word positions inspected, every emitted predecessor
+verified strictly backwards and exact. 16 KiB profile emits a
+candidate for ~98.8% of positions with any exact predecessor; 64 KiB
+profiles ~99.9%. Many are not the nearest (only ~42% and ~54% of
+emitted matches respectively), because run suppression, nearby
+shortcuts and bounded sampling intentionally trade quality for time.
+No invalid candidates and all 144 outputs decoded byte-exactly.
+Raw candidate verification CSV retained.
+
+Research only, no production GPU activation. Next: reduce index
+scratch, improve match length and distance selection, parallelize
+greedy parsing, calibrate CPU/iGPU shared bandwidth and actual CAS
+traffic. The Mesa Rusticl unpatched-libclc warning remains. No Rust
+build or sccache bypass required for these standalone OpenCL tests.

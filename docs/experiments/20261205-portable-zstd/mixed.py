@@ -24,7 +24,7 @@ def main():
     p.add_argument('corpus',type=Path)
     p.add_argument('--repeat',type=int,default=8)
     p.add_argument('--rounds',type=int,default=3)
-    p.add_argument('--profile',choices=('old','split4','ordered2','split512'),default='old')
+    p.add_argument('--profile',choices=('old','split4','ordered2','split512','pred16','pred64','pred64-1024'),default='old')
     p.add_argument('--workers',type=int)
     p.add_argument('--share',type=int)
     args=p.parse_args()
@@ -42,6 +42,11 @@ def main():
                        adaptive_huffman=True,adaptive_fse=True,hash_probes=4)
         if args.profile=='ordered2':options['ordered_buckets']=2
         if args.profile=='split512':options['segment']=512
+    if args.profile.startswith('pred'):
+        options.update(predecessor=True,open_hash=False,pred_separate=2,pred_bits=11,pred_limit=16)
+        if args.profile.startswith('pred64'):
+            options.update(history=65536,local=False,pred_bits=13,pred_limit=64,segment=512)
+        if args.profile=='pred64-1024':options['segment']=1024
     enc=Encoder(**options)
     def gpu_batch(batch):
         return [(i,b) for k in range(0,len(batch),64)

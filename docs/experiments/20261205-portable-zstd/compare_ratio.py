@@ -24,7 +24,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('corpus',type=Path)
     p.add_argument('--rounds',type=int,default=5)
-    p.add_argument('--suite',choices=('ratio','matching','final'),default='matching')
+    p.add_argument('--suite',choices=('ratio','matching','final','predecessor','host'),default='matching')
     p.add_argument('--capacity',type=int,default=64)
     args=p.parse_args()
     paths=sorted(args.corpus.glob('*.bin'))
@@ -61,10 +61,35 @@ def main():
             'ordered-512':adaptive|dict(segment=512,ordered_buckets=2),
             'split-1024':adaptive|dict(segment=1024),
         }
+    if args.suite=='predecessor':
+        adaptive=dict(open_hash=True,repeat_offsets=True,adaptive_huffman=True,adaptive_fse=True,split=True,hash_probes=4)
+        pred=adaptive|dict(predecessor=True,open_hash=False,pred_separate=2)
+        profiles={
+            'old':dict(hash_bits=12),
+            'split-4probe':adaptive,
+            'pred-12':pred|dict(pred_bits=12),
+            'pred-11-limit16':pred|dict(pred_bits=11,pred_limit=16),
+            'pred-12-vector':pred|dict(pred_bits=12,pred_vector=True),
+            'pred-11-vector':pred|dict(pred_bits=11,pred_vector=True),
+            'pred-512':pred|dict(pred_bits=12,segment=512),
+            'temporal-8':adaptive|dict(predecessor=True,open_hash=False,temporal=8,pred_bits=12),
+        }
+    if args.suite=='host':
+        adaptive=dict(open_hash=True,repeat_offsets=True,adaptive_huffman=True,adaptive_fse=True,split=True,hash_probes=4)
+        pred=adaptive|dict(predecessor=True,open_hash=False,pred_separate=2,pred_bits=11,pred_limit=16)
+        longer=pred|dict(history=65536,local=False,pred_bits=13,pred_limit=64,segment=512)
+        profiles={
+            'split-4probe':adaptive,
+            'pred-16k':pred,
+            'pred-16k-direct':pred|dict(host_mode=1),
+            'pred-16k-mapped':pred|dict(host_mode=2),
+            'pred-64k':longer,
+            'pred-64k-1024':longer|dict(segment=1024),
+        }
     # Keep resident arenas bounded: create one profile at a time per round,
     # warm up, then collect the measured round. JIT/allocation excluded.
     import sys
-    stages=['find_candidates','parse_candidates','match_parse','choose_huffman','prepare_fse','emit_blocks','install_fse','install_tree','measure_frames','prefix_frames','pack_frames']
+    stages=['find_predecessors','build_predecessors','query_predecessors','find_temporal','find_candidates','parse_candidates','match_parse','choose_huffman','prepare_fse','emit_blocks','install_fse','install_tree','measure_frames','prefix_frames','pack_frames']
     writer=csv.writer(sys.stdout,lineterminator="\n")
     writer.writerow(['profile','round','raw_bytes','frames','stored_bytes','wall_ms','cpu_ms']+stages)
     for rnd in range(args.rounds):
