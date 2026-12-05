@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from matched_predecessor_vulkan import PROFILES
 
 def divide(paths,fraction):
     # Deterministic size balancing. Assign each object to the lane whose
@@ -70,7 +71,8 @@ def main():
     p.add_argument('corpus',type=Path);p.add_argument('build',type=Path);p.add_argument('compiler',type=Path);p.add_argument('output',type=Path)
     p.add_argument('--rounds',type=int,default=7)
     p.add_argument('--fractions',nargs='+',type=float,default=[0.1,0.2,0.3,0.4])
-    p.add_argument('--history',type=int,choices=[16384,65536],default=16384)
+    p.add_argument('--history',type=int,choices=[16384,32768,65536],default=16384)
+    p.add_argument('--gpu-profile',choices=PROFILES)
     a=p.parse_args()
     here=Path(__file__).parent
     paths=sorted(a.corpus.glob('*.bin'))
@@ -82,7 +84,7 @@ def main():
             cpu_paths,gpu_paths=divide(paths,frac)
             actual=sum(p.stat().st_size for p in gpu_paths)/total
             cpu_common=[str(here/'cpu_fd_probe.py'),str(a.corpus),'--rounds',str(a.rounds),'--transport','sendfile','--synchronized']
-            gpu_cmd=[str(here/'vulkan_cas_probe.py'),str(a.corpus),str(a.build),str(a.compiler),'--rounds',str(a.rounds),'--modes','dma-scratch','--transport','sendfile','--synchronized','--history',str(a.history),'--files',*[p.name for p in gpu_paths]]
+            gpu_cmd=[str(here/'vulkan_cas_probe.py'),str(a.corpus),str(a.build),str(a.compiler),'--rounds',str(a.rounds),'--modes','dma-scratch','--transport','sendfile','--synchronized','--history',str(a.history),*PROFILES.get(a.gpu_profile,[]),'--files',*[p.name for p in gpu_paths]]
             workers=[]
             try:
                 base=Worker(cpu_common,log);workers.append(base)

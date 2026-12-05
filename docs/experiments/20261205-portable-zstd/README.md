@@ -760,3 +760,82 @@ production. Test 64 KiB history in mixed workloads to improve ratio.
 The compiler executable and native helper remain in the scoped build
 directory for continued experimentation; downloaded tarballs and
 redundant concatenated corpus/debug fixtures can be discarded.
+
+### Compact predecessor index and entropy geometry (native Vulkan)
+
+Packed 16-bit bucket counters use one 32-bit atomic_add for either
+half, with no possible carry: every history domain contains at most
+65533 valid 4-byte starting positions. A Blelloch scan over pairs
+preserves the original even-bucket count in the low half and scans
+pair totals in the high half; scatter increments the two exclusive
+prefixes independently. Global bucket ends also stay packed.
+Position-only index stores unsigned 16-bit positions and tests exact
+input words instead of comparing truncated tags. The two options are
+independent. Full-key variant combines bucket bits and a position-
+sized tag to retain the complete reversible 32-bit hash; exact
+input verification is retained. A dense 14-bit table increases
+scan cost and allocation, and was not a useful performance choice.
+
+Other tested options: per-lane chunk scan, fingerprint-first
+selection with exact fallback, early short-period repeat filtering,
+stride-2/4 sampled index with positional query, separate tiled LDS
+query. Early filtering roughly halves query time but doubles build
+time on loaded Acer; tag-first, vector and tiled query generally
+regress. Sampled index loses match coverage and ratio. Packed positions
+alone on Asus: 79.46 ms versus 78.23 ms baseline, same ratio, 10.6 MiB
+lower logical reservation; stride-2 75.44 ms but +5.8% stored bytes.
+Keep these as experimental controls, not new production defaults.
+
+Final matched Acer (4 trials/profile, same 25.17 MB corpus, canonical
+CAS, BLAKE3, DMA-BUF, TCP sendfile, independent verification):
+
+| Profile | Wall ms | CPU ms | Stored MB | Reserved MiB | Build ms | Query ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 KiB / 256 baseline | 119.81 | 11.06 | 11.867 | 270.30 | 23.69 | 31.68 |
+| Packed heads+positions / 256 | 111.33 | 11.04 | 11.871 | 259.70 | 18.65 | 32.67 |
+| Packed heads+positions / 512 | 109.38 | 10.63 | 11.434 | 257.11 | 11.04 | 32.81 |
+| Packed heads+positions / 1024 | 113.83 | 10.80 | 11.209 | 255.81 | 11.09 | 31.23 |
+| Unpacked / 1024 | 119.31 | 10.57 | 11.206 | 269.05 | 18.11 | 30.73 |
+
+512-byte packed profile: wall -8.7%, throughput +9.5%, stored -3.65%,
+reserved -13.19 MiB, build -53.4%. 1024-byte packed: wall -5.0%,
+stored -5.55%, reserved -14.48 MiB. Higher ratio alternate 64 KiB/
+1024 B: 10.425 MB (10.3% over CPU Zstd1's 9.451 MB) at 168.72 ms
+versus 116.31 ms baseline in preceding Acer sweep. Packed 64 KiB
+counters alone regress to 176.22 ms. 32 KiB/1024 gives 10.666 MB
+at 163.18 ms. Asus loaded sweep shows large variation; packed heads
++positions/256 256.49 ms versus 307.47 ms baseline, but not a
+controlled-clock result. 16 KiB/1024 unpacked 189.47 ms in that
+sweep. Prefer compact 512/1024 profiles for subsequent testing;
+no fixed universal ratio/latency policy or production activation.
+
+Mixed persistent workers on Acer (7 paired rounds per profile/share):
+| Profile | GPU share | CPU-only wall ms | Mixed wall ms | CPU-only / mixed CPU ms | Paired throughput | Stored growth |
+|---|---:|---:|---:|---:|---:|---:|
+| 16-base | 12.4% | 71.78 | 97.90 | 72.31 / 71.42 | -24.2% | 3.56% |
+| 16-base | 20.7% | 63.48 | 62.76 | 63.08 / 56.21 | +1.6% | 4.83% |
+| Packed 512 | 12.4% | 63.44 | 57.99 | 63.11 / 60.13 | +10.7% | 2.95% |
+| Packed 512 | 20.7% | 63.33 | 60.92 | 63.13 / 56.65 | +3.7% | 3.97% |
+| Packed 1024 | 12.4% | 63.96 | 58.28 | 63.45 / 60.55 | +9.7% | 2.65% |
+| Packed 1024 | 20.7% | 64.29 | 70.51 | 63.94 / 56.33 | -9.8% | 3.53% |
+| 64 KiB | 12.4% | 63.83 | 64.90 | 63.62 / 65.56 | -2.4% | 1.29% |
+| 64 KiB | 20.7% | 67.03 | 75.86 | 66.10 / 61.77 | -13.8% | 1.79% |
+
+Median paired ratios are distinct from ratios of medians. These are
+conditional gains, not a general throughput guarantee. 176 timed
+standalone full corpus runs and 112 timed mixed/CPU runs passed.
+Candidate validation: 77,243,099 inspected positions, 720 frames,
+20 profiles/backend combinations (18 Vulkan + 2 OpenCL). Every
+nonzero distance strictly backward and exact, independent libzstd
+decode. Sparse profiles emit fewer matches; no invalid matches.
+Full-key geometry requires power-of-two domain and enough bucket
+bits. Existing native backend remains research C/Python; actual
+production Rust backend, leases and real network remain next.
+
+Reproduce:
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 matched_predecessor_vulkan.py CORPUS BUILD CLSPV results/vulkan-pred-final.csv --repeats 2 --rounds 2 --profiles 16-base 16-heads-pos 16-heads-pos-512 16-heads-pos-1024 16-seg1024
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 mixed_vulkan.py CORPUS BUILD CLSPV results/vulkan-mixed-packed.csv --rounds 7 --fractions 0.1 0.2 --gpu-profile 16-heads-pos-512
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 verify_predecessor.py CORPUS --experimental --vulkan-build BUILD --compiler CLSPV --profiles 16-heads-pos-512 16-heads-pos-1024
+
+Raw timings and candidate checks in results/vulkan-pred-*,
+results/vulkan-mixed-*-acer.csv and results/opencl-pred-final-candidates.csv.

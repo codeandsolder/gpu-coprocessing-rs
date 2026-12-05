@@ -94,6 +94,8 @@ def main():
             '64-sparse2':longer|sparse2,
             '16-heads':dict(pred_packed_heads=True),
             '16-heads-pos':dict(pred_packed_heads=True,pred_packed_pos=True),
+            '16-heads-pos-512':dict(pred_packed_heads=True,pred_packed_pos=True,segment=512),
+            '16-heads-pos-1024':dict(pred_packed_heads=True,pred_packed_pos=True,segment=1024),
             '16-fullkey':dict(pred_packed_heads=True,pred_bits=14,pred_full_key=True),
             '32-heads':dict(history=32768,segment=512,pred_bits=12,pred_limit=64,pred_packed_heads=True),
             '64-heads':longer|dict(pred_packed_heads=True),

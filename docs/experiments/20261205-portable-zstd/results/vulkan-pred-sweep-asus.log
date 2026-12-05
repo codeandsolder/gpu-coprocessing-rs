@@ -1,0 +1,44 @@
+16-base repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-packed repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse2 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse4 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse2-packed repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile1 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile2 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile4 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile2-heads repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+64-base repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+64-sparse2 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-base repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+64-sparse2 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+64-base repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile2-heads repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile4 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile2 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-tile1 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse2-packed repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse4 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-sparse2 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-packed repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)

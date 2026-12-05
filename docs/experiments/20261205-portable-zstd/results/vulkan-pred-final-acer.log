@@ -1,0 +1,20 @@
+16-base repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos-512 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos-1024 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-seg1024 repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-base repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-seg1024 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos-1024 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos-512 repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+16-heads-pos repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)

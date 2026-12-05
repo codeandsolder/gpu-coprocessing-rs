@@ -14,6 +14,8 @@ PROFILES={
     '16-tile4':['--pred-query-tiles','4'],
     '16-tile2-heads':['--pred-query-tiles','2','--pred-query-local-heads'],
     '16-heads':['--pred-packed-heads'],
+    '16-heads-pos-1024':['--pred-packed-heads','--pred-packed-pos','--segment','1024'],
+    '16-heads-pos-512':['--pred-packed-heads','--pred-packed-pos','--segment','512'],
     '16-heads-pos':['--pred-packed-heads','--pred-packed-pos'],
     '16-heads12':['--pred-packed-heads','--pred-bits','12'],
     '16-fullkey':['--pred-packed-heads','--pred-bits','14','--pred-full-key'],

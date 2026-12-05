@@ -46,7 +46,7 @@ class Encoder:
         source=source.replace('#include "parallel_pack.cl"',Path(__file__).with_name("parallel_pack.cl").read_text())
         source=("#define PRED_CHUNK_SCAN\n" if pred_chunk_scan else "")+("#define PRED_TAG_FIRST\n" if pred_tag_first else "")+("#define PRED_RUN_FILTER\n" if pred_run_filter else "")+("#define PRED_PACKED_POS\n" if pred_packed_pos else "")+f"#define PRED_INDEX_STRIDE {pred_index_stride}u\n"+(f"#define PRED_QUERY_TILES {pred_query_tiles}u\n" if pred_query_tiles else "")+("#define PRED_QUERY_LOCAL_HEADS\n" if pred_query_local_heads else "")+("#define PRED_PACKED_HEADS\n" if pred_packed_heads else "")+("#define PRED_FULL_KEY\n" if pred_full_key else "")+source
         assert not pred_packed_heads or (pred_separate and history<=65536 and pred_bits>=1 and not pred_chunk_scan and (2*(1<<pred_bits)+(history if local else 0))<=65536)
-        assert not pred_full_key or (pred_separate and not pred_packed_pos and (1<<pred_bits)>=history)
+        assert not pred_full_key or (pred_separate and not pred_packed_pos and history>0 and history&(history-1)==0 and (1<<pred_bits)>=history)
         assert not pred_query_tiles or (pred_separate and local and history+((2 if pred_packed_heads else 4)*(1<<pred_bits) if pred_query_local_heads else 0)<=65536)
         assert not pred_query_local_heads or pred_query_tiles
         assert not pred_packed_pos or (pred_separate and not pred_tag_first and not pred_vector)
