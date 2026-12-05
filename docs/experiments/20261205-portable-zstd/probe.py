@@ -7,7 +7,7 @@ import random
 import time
 from pathlib import Path
 from runtime import Runtime,P,U,CHUNK,compress,decompress,bound,zcheck,ptr
-from tables import generate,huffman_source
+from tables import generate,huffman_source,huffman_bank_source
 
 BLOCK=32768
 BLOCKS=CHUNK//BLOCK
@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -27,12 +27,16 @@ class Encoder:
         self.split=split
         self.parallel_layout=parallel_layout
         self.reuse_huf=reuse_huf
+        self.adaptive_huffman=adaptive_huffman
         self.r=Runtime()
         r=self.r
-        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
+        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
         p=r.program(source)
         self.match=r.kernel(p,"match_parse")
         self.emit=r.kernel(p,"emit_blocks")
+        if adaptive_huffman:
+            self.choose=r.kernel(p,"choose_huffman")
+            self.choices=r.buffer(capacity*4)
         if reuse_huf:self.install=r.kernel(p,"install_tree")
         if split:
             self.find=r.kernel(p,"find_candidates")
@@ -64,8 +68,12 @@ class Encoder:
             r.run(self.parse,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.candidates),P(self.seq),P(self.counts),U(count*self.blocks_per_frame))
         else:
             r.run(self.match,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.seq),P(self.counts),U(self.stride))
-        r.run(self.emit,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.encoded),P(self.blocks),U(count*self.blocks_per_frame))
-        if self.reuse_huf:r.run(self.install,count,128,P(self.sizes),P(self.blocks),P(self.encoded))
+        huf_args=()
+        if self.adaptive_huffman:
+            r.run(self.choose,count,128,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.choices))
+            huf_args=(P(self.choices),)
+        r.run(self.emit,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.encoded),P(self.blocks),U(count*self.blocks_per_frame),*huf_args)
+        if self.reuse_huf:r.run(self.install,count,128,P(self.sizes),P(self.blocks),P(self.encoded),*huf_args)
         if self.parallel_layout:
             r.run(self.measure,count,128,P(self.sizes),P(self.blocks),P(self.meta))
             r.run(self.prefix,1,1,P(self.meta),U(count))
@@ -125,14 +133,24 @@ def main():
     p.add_argument("--huffman",action="store_true")
     p.add_argument("--reuse-huf",action="store_true")
     p.add_argument("--two-hashes",action="store_true")
+    p.add_argument("--repeat-offsets",action="store_true")
+    p.add_argument("--open-hash",action="store_true")
+    p.add_argument("--adaptive-huffman",action="store_true")
+    p.add_argument("--long-hash",action="store_true")
+    p.add_argument("--recent-match",action="store_true")
+    p.add_argument("--position-banks",type=int,choices=(1,2,4,8),default=1)
+    p.add_argument("--hash-probes",type=int,choices=(1,2,4,8,16),default=8)
     p.add_argument("--rounds",type=int,default=5)
     p.add_argument("--verify-only",action="store_true")
     args=p.parse_args()
+    if args.long_hash or args.position_banks>1:args.open_hash=True
+    assert not (args.split and (args.long_hash or args.recent_match))
+    if args.adaptive_huffman:args.reuse_huf=True
     if args.reuse_huf:args.huffman=True
     assert 0<args.capacity<=512 and args.stride in (1,2,4,8) and args.segment in (256,512,1024,2048,4096)
     assert args.history in (8192,16384,32768) and args.history//args.segment<=128 and args.history%args.segment==0
-    assert 10<=args.hash_bits<=13 and ((1<<args.hash_bits)*4+(args.history if args.local else 0)<=65536)
-    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes)
+    assert 10<=args.hash_bits<=13 and ((1<<args.hash_bits)*(6 if args.long_hash else 4)+(args.history if args.local else 0)<=65536)
+    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes,args.repeat_offsets,args.open_hash,args.adaptive_huffman,args.long_hash,args.recent_match,args.position_banks,args.hash_probes)
     try:
         frames=list(cases())
         for i in range(0,len(frames),args.capacity):
@@ -153,7 +171,7 @@ def main():
             return out
         def gpu():
             return [f for batch in batches for f in encoder.encode(batch)]
-        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
+        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
         for rnd in range(-1,args.rounds):
             for mode,fn in ([("cpu",cpu),("gpu",gpu)] if rnd%2==0 else [("gpu",gpu),("cpu",cpu)]):
                 t=time.perf_counter();c=time.process_time()
@@ -161,7 +179,7 @@ def main():
                 wall=(time.perf_counter()-t)*1000;cpu_ms=(time.process_time()-c)*1000
                 verify(frames,result)
                 stored=sum(min(len(v),len(f))+8 for v,f in zip(frames,result))+32*len(paths)
-                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
+                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{int(args.repeat_offsets)},{int(args.open_hash)},{int(args.adaptive_huffman)},{int(args.long_hash)},{int(args.recent_match)},{args.position_banks},{args.hash_probes},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
     finally:
         encoder.close()
 if __name__=="__main__":main()

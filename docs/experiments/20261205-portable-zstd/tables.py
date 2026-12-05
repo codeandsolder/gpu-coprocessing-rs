@@ -47,12 +47,21 @@ def generate():
 # A complete, static byte alphabet with a format-compatible Huffman tree.
 # The generic prior favors zero, small integers and printable ASCII; it is
 # deliberately independent of the evaluation corpus.
-def static_huffman():
+def static_huffman(prior=0):
     import heapq
     from collections import Counter
     lengths=[0]*256
-    heap=[(64 if b==0 else 8 if b==255 else 4 if b<16 else
-           3 if 32<=b<127 else 1,b,[b]) for b in range(256)]
+    def weight(b):
+        # Generic, corpus-independent priors. Smoothing keeps all 256
+        # symbols represented and lengths within the format's limit.
+        if prior==0:return 64 if b==0 else 8 if b==255 else 4 if b<16 else 3 if 32<=b<127 else 1
+        if prior==1:return 32 if b==0 else 6 if b<32 or b>=240 else 2
+        if prior==2:return 48 if b==32 else 12 if 97<=b<=122 else 6 if 65<=b<=90 or 48<=b<=57 else 2 if 32<=b<127 else 1
+        if prior==3:return 24 if b==0 else 8 if b in (1,2,3,4,8,16,255) else 4 if b<64 else 2
+        if prior==4:return 12 if b in (0x48,0x89,0x8b,0x8d,0x83,0x0f,0x90,0xc3,0xe8,0xff) else 8 if b==0 else 2
+        if prior==5:return 8 if b in (0,32,255) else 4 if b<128 else 3
+        raise ValueError(prior)
+    heap=[(weight(b),b,[b]) for b in range(256)]
     heapq.heapify(heap)
     serial=256
     while len(heap)>1:
@@ -125,3 +134,14 @@ def huffman_source():
         +'__constant uchar HUF_BITS[]={'+','.join(map(str,lengths))+'};\n'
         +'__constant ushort HUF_CODE[]={'+','.join(map(str,codes))+'};\n'
         +'__constant uchar HUF_TREE[]={'+','.join(map(str,tree))+'};\n')
+
+def huffman_bank_source():
+    bank=[static_huffman(i) for i in range(6)]
+    assert all(len(t)<=128 for _,_,t in bank)
+    def array(name,kind,values):
+        return f'__constant {kind} {name}[]={{'+','.join(map(str,values))+'};\n'
+    return ('#define HUF_BANK_COUNT 6u\n#define HUF_TREE_STRIDE 128u\n'
+        +array('HUF_BANK_BITS','uchar',[v for l,_,_ in bank for v in l])
+        +array('HUF_BANK_CODE','ushort',[v for _,c,_ in bank for v in c])
+        +array('HUF_BANK_SIZE','uint',[len(t) for _,_,t in bank])
+        +array('HUF_BANK_TREE','uchar',[v for _,_,t in bank for v in t.ljust(128,b'\0')]))
