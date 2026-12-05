@@ -412,3 +412,7 @@ file/transport traffic; then revisit GPU match length selection and
 bounded portable decode. All current results use Renoir OpenCL; no
 production activation, Rust rebuild or sccache bypass. Mesa warning
 about unpatched libclc persists.
+
+### SVM follow-up
+
+Renoir Rusticl reports coarse-grained buffer SVM, but no fine-grained buffer or system SVM. svm_probe.py verifies 32 MiB CPU-written data transformed in place through a single clSVMAlloc pointer, six rounds, zero explicit clEnqueueWriteBuffer/ReadBuffer calls. Median ownership release + XOR kernel + host acquire 16.211 ms on this run. This demonstrates shared-pointer functionality, not proof of no hidden driver migration/copy. Next test full encoder using SVM-backed ingress and egress, producer reads directly into mapped input, and event-controlled ownership; compare against ordinary buffers, CL_MEM_USE_HOST_PTR and prior CL_MEM_ALLOC_HOST_PTR.
