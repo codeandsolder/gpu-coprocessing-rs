@@ -137,6 +137,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('corpus',type=Path);p.add_argument('build',type=Path);p.add_argument('compiler',type=Path)
     p.add_argument('--rounds',type=int,default=5)
+    p.add_argument('--synchronized',action='store_true')
     p.add_argument('--files',nargs='+',help='select exact corpus filenames')
     p.add_argument('--fixed-entropy',action='store_true')
     p.add_argument('--serial-pack',action='store_true')
@@ -148,10 +149,11 @@ def main():
     p.add_argument('--modes',nargs='+',choices=['native','dma','dma-output','dma-scratch','native-scratch','dma-output-scratch'],default=['native','dma'])
     p.add_argument('--transport',choices=['none','send','sendfile','vmsplice','sendv','zerocopy'],default='none')
     a=p.parse_args()
+    assert not a.synchronized or a.transport!='none'
     paths=sorted(a.corpus.glob('*.bin')) if not a.files else [a.corpus/f for f in a.files];objects=[p.read_bytes() for p in paths]
     assert paths
     cap=sum(max(1,(len(x)+CHUNK-1)//CHUNK) for x in objects)
-    print('mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes',flush=True)
+    print('mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes,done_ns',flush=True)
     for mode in a.modes:
         runtime=functools.partial(VulkanRuntime,build=a.build,compiler=a.compiler,scratch=mode.endswith('-scratch'))
         enc=Encoder(capacity=cap,stride=1,segment=256 if a.history==16384 else 1024,history=a.history,hash_bits=12,local=a.history==16384,parallel_layout=True,huffman=not a.no_huffman,reuse_huf=not a.no_huffman,repeat_offsets=True,adaptive_huffman=not (a.fixed_entropy or a.no_huffman),adaptive_fse=not a.fixed_entropy,split=True,predecessor=True,pred_separate=2,pred_bits=11 if a.history==16384 else 13,pred_limit=16 if a.history==16384 else 64,profile=True,alias_scratch=True,host_mode=2,cas_output=True,parallel_pack=0 if a.serial_pack or a.direct_objects else a.pack_lanes,direct_objects=a.direct_objects,runtime_factory=runtime,
@@ -164,6 +166,9 @@ def main():
             with transport(cap*(CHUNK+48),a.transport,'tcp') as tx:
                 for rnd in range(-1,a.rounds):
                     r.timings.clear()
+                    if a.synchronized and rnd>=0:
+                        print('READY',flush=True)
+                        if sys.stdin.readline().strip()!='GO':raise EOFError('missing GO')
                     t=time.perf_counter();cpu=time.process_time();sender=time.thread_time()
                     addr=r.map(enc.input,cap*CHUNK,4)
                     try:sizes,plan,items=fill(addr,paths)
@@ -185,20 +190,26 @@ def main():
                             data=tx.send(addr,fd,ranges,total)
                             transport_wall=(time.perf_counter()-tx_t)*1000
                             transport_cpu=(time.thread_time()-tx_cpu)*1000
-                            pos=0;physical=[]
-                            check_t=time.perf_counter();check_c=time.process_time();check_s=time.thread_time()
-                            for _,n in ranges:physical.append(bytes(data[pos:pos+n]));pos+=n
                         else:
                             check_t=time.perf_counter();check_c=time.process_time();check_s=time.thread_time()
                             if fd>=0:
                                 physical=[os.pread(fd,n,base) for base,n in ranges]
                             else:
                                 physical=[C.string_at(addr+base,n) for base,n in ranges]
-                        verify_wall=time.perf_counter()-check_t;verify_cpu=time.process_time()-check_c;verify_sender=time.thread_time()-check_s
+                            verify_wall=time.perf_counter()-check_t;verify_cpu=time.process_time()-check_c;verify_sender=time.thread_time()-check_s
                     finally:r.unmap(cas.output,addr)
                     wall=(time.perf_counter()-t-verify_wall)*1000
                     cpums=(time.process_time()-cpu-verify_cpu)*1000
                     sender_ms=(time.thread_time()-sender-verify_sender)*1000
+                    done=time.perf_counter_ns()-round(verify_wall*1e9)
+                    row=(mode if a.transport=='none' else mode+':'+a.transport,rnd,sum(map(len,objects)),*[round(v,5) for v in (wall,cpums,ingress,ready-ingress,wall-ready,sum(r.timings.values()),total,sender_ms,transport_wall,transport_cpu,r.reserved_bytes)],done)
+                    if rnd>=0 and a.synchronized:
+                        print(*row,sep=',',flush=True)
+                        if sys.stdin.readline().strip()!='VERIFY':raise EOFError('missing VERIFY')
+                    if tx is not None:
+                        pos=0;physical=[]
+                        for _,n in ranges:physical.append(bytes(data[pos:pos+n]));pos+=n
+                        data.release()
                     for path,obj,wire,digest in zip(paths,objects,physical,digests):
                         try:verify([obj],[wire],[digest])
                         except Exception:
@@ -209,7 +220,8 @@ def main():
                             print('verification failed',mode,rnd,path, 'hash',digest.hex(),file=sys.stderr)
                             raise
                     if rnd>=0:
-                        print(mode if a.transport=='none' else mode+':'+a.transport,rnd,sum(map(len,objects)),*[round(v,5) for v in (wall,cpums,ingress,ready-ingress,wall-ready,sum(r.timings.values()),total,sender_ms,transport_wall,transport_cpu,r.reserved_bytes)],sep=',',flush=True)
+                        if a.synchronized:print('VERIFIED',flush=True)
+                        else:print(*row,sep=',',flush=True)
                         if a.stages:
                             with a.stages.open('a') as f:f.write(json.dumps(dict(mode=mode,round=rnd,history=a.history,pack_lanes=a.pack_lanes,direct=a.direct_objects,timings=r.timings))+'\n')
         finally:enc.close()

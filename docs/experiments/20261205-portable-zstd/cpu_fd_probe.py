@@ -8,6 +8,7 @@ import ctypes as C
 import mmap
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 import blake3
@@ -22,9 +23,11 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('corpus',type=Path)
     parser.add_argument('--rounds',type=int,default=5)
+    parser.add_argument('--files',nargs='+')
+    parser.add_argument('--synchronized',action='store_true')
     parser.add_argument('--transport',choices=['none','send','sendfile','vmsplice','sendv','zerocopy'],default='sendfile')
     a=parser.parse_args()
-    paths=sorted(a.corpus.glob('*.bin'));objects=[p.read_bytes() for p in paths]
+    paths=sorted(a.corpus.glob('*.bin')) if not a.files else [a.corpus/f for f in a.files];objects=[p.read_bytes() for p in paths]
     assert paths
     cap=sum(max(1,(len(x)+CHUNK-1)//CHUNK) for x in objects)
     nbytes=sum(map(len,objects));input_size=cap*CHUNK
@@ -36,8 +39,11 @@ def main():
     try:
         with mmap.mmap(-1,input_size,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS) as inp,mmap.mmap(fd,capacity) as out,transport(capacity,a.transport,'tcp') as tx:
             input_address=C.addressof(C.c_char.from_buffer(inp));output_address=C.addressof(C.c_char.from_buffer(out))
-            print('mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes',flush=True)
+            print('mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes,done_ns',flush=True)
             for rnd in range(-1,a.rounds):
+                if a.synchronized and rnd>=0:
+                    print('READY',flush=True)
+                    if sys.stdin.readline().strip()!='GO':raise EOFError('missing GO')
                 t=time.perf_counter();cpu=time.process_time();sender=time.thread_time()
                 sizes,plan,items=fill(input_address,paths)
                 ingress=(time.perf_counter()-t)*1000
@@ -68,13 +74,19 @@ def main():
                     transport_wall=(time.perf_counter()-tx_t)*1000
                     transport_cpu=(time.thread_time()-tx_cpu)*1000
                 wall=(time.perf_counter()-t)*1000;cpums=(time.process_time()-cpu)*1000;sender_ms=(time.thread_time()-sender)*1000
+                done=time.perf_counter_ns()
+                row=('cpu:'+a.transport,rnd,nbytes,*[round(v,5) for v in (wall,cpums,ingress,ready-ingress,wall-ready,0,total,sender_ms,transport_wall,transport_cpu,input_size+capacity)],done)
+                if rnd>=0 and a.synchronized:
+                    print(*row,sep=',',flush=True)
+                    if sys.stdin.readline().strip()!='VERIFY':raise EOFError('missing VERIFY')
                 if tx is None:physical=[os.pread(fd,n,base) for base,n in ranges]
                 else:
                     physical=[];pos=0
                     for _,n in ranges:physical.append(bytes(data[pos:pos+n]));pos+=n
                     data.release()
                 verify(objects,physical,digests)
-                if rnd>=0:print('cpu:'+a.transport,rnd,nbytes,*[round(v,5) for v in (wall,cpums,ingress,ready-ingress,wall-ready,0,total,sender_ms,transport_wall,transport_cpu,input_size+capacity)],sep=',',flush=True)
+                if rnd>=0 and a.synchronized:print('VERIFIED',flush=True)
+                elif rnd>=0:print(*row,sep=',',flush=True)
     finally:
         freectx(ctx);os.close(fd)
 if __name__=='__main__':main()
