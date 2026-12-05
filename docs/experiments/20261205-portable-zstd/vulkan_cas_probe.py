@@ -144,13 +144,16 @@ def main():
     p.add_argument('--direct-objects',action='store_true')
     p.add_argument('--stages',type=Path)
     p.add_argument('--pack-lanes',type=int,default=16)
-    p.add_argument('--history',type=int,choices=[16384,65536],default=16384)
+    p.add_argument('--history',type=int,choices=[16384,32768,65536],default=16384)
     p.add_argument('--no-huffman',action='store_true')
     p.add_argument('--pred-chunk-scan',action='store_true')
     p.add_argument('--pred-tag-first',action='store_true')
     p.add_argument('--pred-vector',action='store_true')
     p.add_argument('--pred-run-filter',action='store_true')
     p.add_argument('--pred-packed-pos',action='store_true')
+    p.add_argument('--pred-packed-heads',action='store_true')
+    p.add_argument('--pred-full-key',action='store_true')
+    p.add_argument('--global-input',action='store_true')
     p.add_argument('--pred-query-tiles',type=int,choices=(1,2,4,8),default=0)
     p.add_argument('--pred-query-local-heads',action='store_true')
     p.add_argument('--pred-index-stride',type=int,choices=(1,2,4,8),default=1)
@@ -167,7 +170,7 @@ def main():
     print('mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes,done_ns',flush=True)
     for mode in a.modes:
         runtime=functools.partial(VulkanRuntime,build=a.build,compiler=a.compiler,scratch=mode.endswith('-scratch'))
-        enc=Encoder(capacity=cap,stride=a.pred_index_stride,segment=a.segment or (256 if a.history==16384 else 1024),history=a.history,hash_bits=12,local=a.history==16384,parallel_layout=True,huffman=not a.no_huffman,reuse_huf=not a.no_huffman,repeat_offsets=True,adaptive_huffman=not (a.fixed_entropy or a.no_huffman),adaptive_fse=not a.fixed_entropy,split=True,predecessor=True,pred_separate=1 if a.pred_index_stride>1 else 2,pred_bits=a.pred_bits or (11 if a.history==16384 else 13),pred_limit=a.pred_limit or (16 if a.history==16384 else 64),pred_chunk_scan=a.pred_chunk_scan,pred_tag_first=a.pred_tag_first,pred_vector=a.pred_vector,pred_run_filter=a.pred_run_filter,pred_packed_pos=a.pred_packed_pos,pred_index_stride=a.pred_index_stride,pred_query_tiles=a.pred_query_tiles,pred_query_local_heads=a.pred_query_local_heads,profile=True,alias_scratch=True,host_mode=2,cas_output=True,parallel_pack=0 if a.serial_pack or a.direct_objects else a.pack_lanes,direct_objects=a.direct_objects,runtime_factory=runtime,
+        enc=Encoder(capacity=cap,stride=a.pred_index_stride,segment=a.segment or {16384:256,32768:512,65536:1024}[a.history],history=a.history,hash_bits=12,local=a.history<=32768 and not a.global_input,parallel_layout=True,huffman=not a.no_huffman,reuse_huf=not a.no_huffman,repeat_offsets=True,adaptive_huffman=not (a.fixed_entropy or a.no_huffman),adaptive_fse=not a.fixed_entropy,split=True,predecessor=True,pred_separate=1 if a.pred_index_stride>1 else 2,pred_bits=a.pred_bits or {16384:11,32768:12,65536:13}[a.history],pred_limit=a.pred_limit or (16 if a.history==16384 else 64),pred_chunk_scan=a.pred_chunk_scan,pred_tag_first=a.pred_tag_first,pred_vector=a.pred_vector,pred_run_filter=a.pred_run_filter,pred_packed_pos=a.pred_packed_pos,pred_index_stride=a.pred_index_stride,pred_query_tiles=a.pred_query_tiles,pred_query_local_heads=a.pred_query_local_heads,pred_packed_heads=a.pred_packed_heads,pred_full_key=a.pred_full_key,profile=True,alias_scratch=True,host_mode=2,cas_output=True,parallel_pack=0 if a.serial_pack or a.direct_objects else a.pack_lanes,direct_objects=a.direct_objects,runtime_factory=runtime,
             input_factory=lambda r,size:r.shared(size,mode in ('dma','dma-scratch')),
             frame_output_factory=lambda r,size:r.buffer(size))
         try:

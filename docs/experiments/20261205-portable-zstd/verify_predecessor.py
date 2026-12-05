@@ -7,6 +7,7 @@ strictly backwards. The reference is diagnostic only; not used in encode.
 """
 import argparse
 import ctypes as C
+import functools
 import random
 from pathlib import Path
 from probe import Encoder,verify
@@ -53,6 +54,10 @@ def check_candidates(enc,frames):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('corpus',type=Path)
+    p.add_argument('--vulkan-build',type=Path)
+    p.add_argument('--compiler',type=Path)
+    p.add_argument('--experimental',action='store_true')
+    p.add_argument('--profiles',nargs='+')
     args=p.parse_args()
     inputs=list(cases())
     paths=sorted(args.corpus.glob('*.bin'))
@@ -68,6 +73,32 @@ def main():
         'pred64-1024':dict(history=65536,local=False,segment=1024,pred_bits=13,pred_limit=64),
         'pred64-mapped-vector':dict(history=65536,local=False,segment=512,pred_bits=14,pred_limit=64,host_mode=2,pred_vector=True),
     }
+    if args.vulkan_build:
+        from vulkan_cas_probe import VulkanRuntime
+        assert args.compiler
+        common['runtime_factory']=functools.partial(VulkanRuntime,build=args.vulkan_build,compiler=args.compiler,scratch=False)
+    if args.experimental:
+        longer=dict(history=65536,local=False,segment=1024,pred_bits=13,pred_limit=64)
+        sparse2=dict(stride=2,pred_index_stride=2,pred_separate=1)
+        profiles={
+            '16-base':{},
+            '16-combined':dict(pred_chunk_scan=True,pred_tag_first=True,pred_run_filter=True),
+            '16-packed':dict(pred_packed_pos=True),
+            '16-sparse2':sparse2,
+            '16-sparse4':dict(stride=4,pred_index_stride=4,pred_separate=1,pred_bits=10),
+            '16-sparse2-packed':sparse2|dict(pred_packed_pos=True),
+            '16-tile2':dict(pred_query_tiles=2),
+            '16-tile2-heads':dict(pred_query_tiles=2,pred_query_local_heads=True),
+            '64-base':longer,
+            '64-combined':longer|dict(pred_chunk_scan=True,pred_tag_first=True,pred_run_filter=True),
+            '64-sparse2':longer|sparse2,
+            '16-heads':dict(pred_packed_heads=True),
+            '16-heads-pos':dict(pred_packed_heads=True,pred_packed_pos=True),
+            '16-fullkey':dict(pred_packed_heads=True,pred_bits=14,pred_full_key=True),
+            '32-heads':dict(history=32768,segment=512,pred_bits=12,pred_limit=64,pred_packed_heads=True),
+            '64-heads':longer|dict(pred_packed_heads=True),
+        }
+    if args.profiles:profiles={name:profiles[name] for name in args.profiles}
     print('profile,frames,positions,reference_matches,gpu_matches,nearest_matches')
     for name,options in profiles.items():
         enc=Encoder(**(common|options))

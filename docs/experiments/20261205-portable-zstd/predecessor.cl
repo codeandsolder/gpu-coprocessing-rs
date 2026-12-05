@@ -3,6 +3,19 @@
 // Candidate width is bounded for highly repetitive or adversarial buckets.
 #ifdef PREDECESSOR
 #define PB (1u << PRED_BITS)
+#ifdef PRED_PACKED_HEADS
+#define HEAD_WORDS (PB/2u)
+#define HEAD_AT(i) ((heads[(i)>>1]>>(((i)&1u)*16u))&65535u)
+#else
+#define HEAD_WORDS PB
+#define HEAD_AT(i) heads[i]
+#endif
+#ifdef PRED_FULL_KEY
+#define POS_MASK (BLOCK-1u)
+#else
+#define POS_MASK 65535u
+#endif
+#define TAG_MASK (~POS_MASK)
 #ifndef PRED_INDEX_STRIDE
 #define PRED_INDEX_STRIDE 1u
 #endif
@@ -29,7 +42,7 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
     uint n=min(BLOCK,sizes[frame]>begin?sizes[frame]-begin:0u);
     __global const uchar *src=input+frame*FRAME+begin;
     __global ushort *out=candidates+block*BLOCK;
-    __local uint heads[PB];
+    __local uint heads[HEAD_WORDS];
 #ifdef LOCAL_INPUT
     __local uint local_src[BLOCK/4];
     for(uint i=lane;i<BLOCK/4;i+=width)local_src[i]=((__global const uint*)src)[i];
@@ -47,7 +60,7 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
     __global uint *index=scratch+block*BLOCK;
 #endif
 #endif
-    for(uint i=lane;i<PB;i+=width)heads[i]=0;
+    for(uint i=lane;i<HEAD_WORDS;i+=width)heads[i]=0;
     barrier(CLK_LOCAL_MEM_FENCE);
 #ifdef PRED_RUN_FILTER
 #define NEAR(p,v) ((p)>=1u&&MATCH_LOAD((p)-1u)==(v)?1u:(p)>=2u&&MATCH_LOAD((p)-2u)==(v)?2u:(p)>=3u&&MATCH_LOAD((p)-3u)==(v)?3u:(p)>=4u&&MATCH_LOAD((p)-4u)==(v)?4u:(p)>=8u&&MATCH_LOAD((p)-8u)==(v)?8u:0u)
@@ -65,10 +78,45 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
             continue;
         }
 #endif
-        atomic_inc((volatile __local uint*)&heads[pred_hash(v)&(PB-1)]);
+        uint bucket=pred_hash(v)&(PB-1);
+#ifdef PRED_PACKED_HEADS
+        // At most BLOCK-3 valid positions, hence no carry between
+        // adjacent 16-bit counters (even at the 64 KiB history limit).
+        atomic_add((volatile __local uint*)&heads[bucket>>1],1u<<((bucket&1u)*16u));
+#else
+        atomic_inc((volatile __local uint*)&heads[bucket]);
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-#ifdef PRED_CHUNK_SCAN
+#ifdef PRED_PACKED_HEADS
+    // Keep each pair's original even-bucket count in the low half,
+    // and scan the pair total in the high half. All prefix sums fit.
+    for(uint i=lane;i<HEAD_WORDS;i+=width){
+        uint v=heads[i],lo=v&65535u;
+        heads[i]=lo|((lo+(v>>16))<<16);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=1;step<HEAD_WORDS;step*=2){
+        for(uint i=(lane+1)*step*2-1;i<HEAD_WORDS;i+=width*step*2)
+            heads[i]+=heads[i-step]&0xffff0000u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(!lane)heads[HEAD_WORDS-1]&=65535u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=HEAD_WORDS/2;step;step/=2){
+        for(uint i=(lane+1)*step*2-1;i<HEAD_WORDS;i+=width*step*2){
+            uint t=heads[i-step]&0xffff0000u;
+            heads[i-step]=(heads[i-step]&65535u)|(heads[i]&0xffff0000u);
+            heads[i]+=t;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for(uint i=lane;i<HEAD_WORDS;i+=width){
+        uint v=heads[i],prefix=v>>16;
+        heads[i]=prefix|((prefix+(v&65535u))<<16);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#elif defined(PRED_CHUNK_SCAN)
     // Each lane owns contiguous buckets, so only the lane totals
     // need a cooperative scan. Bucket count is divisible by width.
     __local uint lane_totals[128];
@@ -116,16 +164,21 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
         if(p>=stride&&MATCH_LOAD(p-stride)==v)continue;
 #endif
         uint h=pred_hash(v);
+#ifdef PRED_PACKED_HEADS
+        uint bucket=h&(PB-1),shift=(bucket&1u)*16u;
+        uint at=(atomic_add((volatile __local uint*)&heads[bucket>>1],1u<<shift)>>shift)&65535u;
+#else
         uint at=atomic_inc((volatile __local uint*)&heads[h&(PB-1)]);
+#endif
 #if (defined(PRED_LOCAL) && !defined(PRED_SORT) && !defined(PRED_TAGGED)) || defined(PRED_PACKED_POS)
         index[at]=(ushort)p;
 #else
-        index[at]=(h&0xffff0000u)|p;
+        index[at]=(h&TAG_MASK)|p;
 #endif
     }
     barrier(CLK_LOCAL_MEM_FENCE|CLK_GLOBAL_MEM_FENCE);
 #ifdef PRED_SEPARATE
-    for(uint i=lane;i<PB;i+=width)ends[block*PB+i]=heads[i];
+    for(uint i=lane;i<HEAD_WORDS;i+=width)ends[block*HEAD_WORDS+i]=heads[i];
 #else
 #ifdef PRED_SORT
     // Each small bucket is sorted once. Entries share the lower hash
@@ -213,24 +266,24 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
     __local uint local_src[BLOCK/4];
     for(uint i=lane;i<BLOCK/4;i+=width)local_src[i]=((__global const uint*)src)[i];
 #ifdef PRED_QUERY_LOCAL_HEADS
-    __local uint local_heads[PB];
-    for(uint i=lane;i<PB;i+=width)local_heads[i]=ends[block*PB+i];
+    __local uint local_heads[HEAD_WORDS];
+    for(uint i=lane;i<HEAD_WORDS;i+=width)local_heads[i]=ends[block*HEAD_WORDS+i];
     __local const uint *heads=local_heads;
 #else
-    __global const uint *heads=ends+block*PB;
+    __global const uint *heads=ends+block*HEAD_WORDS;
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
 #define QUERY_LOAD(p) local_load4(local_src,p)
     for(uint k=tile*width+lane;k<BLOCK;k+=PRED_QUERY_TILES*width){
 #else
-    __global const uint *heads=ends+block*PB;
+    __global const uint *heads=ends+block*HEAD_WORDS;
 #define QUERY_LOAD(p) load4(src,p)
     uint k=i%BLOCK;
     {
 #endif
 #ifdef PRED_BUCKET_ORDER
-    if(k>=heads[PB-1])return;
-    uint at=index[k]&65535u;
+    if(k>=HEAD_AT(PB-1))return;
+    uint at=index[k]&POS_MASK;
 #else
     uint at=k;
     if(at+4>n)return;
@@ -242,18 +295,18 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
     // bounded exact fallback over the same sampled positions.
     uint v=QUERY_LOAD(at),best=0xffffffffu;
     uint h=pred_hash(v),bucket=h&(PB-1);
-    uint lo=bucket?heads[bucket-1]:0,hi=heads[bucket];
+    uint lo=bucket?HEAD_AT(bucket-1):0,hi=HEAD_AT(bucket);
     uint step=max(1u,(hi-lo+PRED_LIMIT-1)/PRED_LIMIT);
     uint latest=0;
     for(uint j=lo;j<hi;j+=step){
-        uint entry=index[j],p=entry&65535u;
-        if((entry&0xffff0000u)==(h&0xffff0000u)&&p<at)latest=max(latest,p+1u);
+        uint entry=index[j],p=entry&POS_MASK;
+        if((entry&TAG_MASK)==(h&TAG_MASK)&&p<at)latest=max(latest,p+1u);
     }
     if(latest){
         if(QUERY_LOAD(latest-1u)==v)best=latest-1u;
         else for(uint j=lo;j<hi;j+=step){
-            uint entry=index[j],p=entry&65535u;
-            if((entry&0xffff0000u)==(h&0xffff0000u)&&p<latest-1u&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
+            uint entry=index[j],p=entry&POS_MASK;
+            if((entry&TAG_MASK)==(h&TAG_MASK)&&p<latest-1u&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
         }
     }
 #ifndef PRED_RUN_FILTER
@@ -278,7 +331,7 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
 #endif
     {
         uint h=pred_hash(v),bucket=h&(PB-1);
-        uint lo=bucket?heads[bucket-1]:0,hi=heads[bucket];
+        uint lo=bucket?HEAD_AT(bucket-1):0,hi=HEAD_AT(bucket);
         uint step=max(1u,(hi-lo+PRED_LIMIT-1)/PRED_LIMIT);
         uint j=lo;
 #ifdef PRED_VECTOR
@@ -287,8 +340,8 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
         // loads; retain exact verification even for a tag collision.
         if(step==1u){
             for(;j+4<=hi;j+=4){
-                uint4 entries=vload4(0,index+j),positions=entries&65535u;
-                int4 valid=((entries&0xffff0000u)==(h&0xffff0000u))&(positions<at);
+                uint4 entries=vload4(0,index+j),positions=entries&POS_MASK;
+                int4 valid=((entries&TAG_MASK)==(h&TAG_MASK))&(positions<at);
                 if(best!=0xffffffffu)valid&=(positions>best);
                 if(!any(valid))continue;
                 for(uint k=0;k<4;k++){
@@ -299,9 +352,9 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
         }
 #endif
         for(;j<hi;j+=step){
-            uint entry=index[j],p=entry&65535u;
+            uint entry=index[j],p=entry&POS_MASK;
 #ifndef PRED_PACKED_POS
-            if((entry&0xffff0000u)!=(h&0xffff0000u))continue;
+            if((entry&TAG_MASK)!=(h&TAG_MASK))continue;
 #endif
             if(p<at&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
         }
