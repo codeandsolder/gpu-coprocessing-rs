@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0,runtime_factory=Runtime,input_factory=None,frame_output_factory=None):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0,runtime_factory=Runtime,input_factory=None,frame_output_factory=None,pred_chunk_scan=False,pred_tag_first=False,pred_run_filter=False,pred_packed_pos=False,pred_index_stride=1,pred_query_tiles=0,pred_query_local_heads=False):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -27,6 +27,7 @@ class Encoder:
         self.split=split
         self.predecessor=predecessor
         self.pred_separate=pred_separate
+        self.pred_query_tiles=pred_query_tiles
         self.host_mode=host_mode
         self.cas_output=cas_output
         self.direct_objects=direct_objects
@@ -43,6 +44,14 @@ class Encoder:
         source=source.replace('#include "adaptive_fse.cl"',Path(__file__).with_name("adaptive_fse.cl").read_text())
         source=source.replace('#include "predecessor.cl"',Path(__file__).with_name("predecessor.cl").read_text())
         source=source.replace('#include "parallel_pack.cl"',Path(__file__).with_name("parallel_pack.cl").read_text())
+        source=("#define PRED_CHUNK_SCAN\n" if pred_chunk_scan else "")+("#define PRED_TAG_FIRST\n" if pred_tag_first else "")+("#define PRED_RUN_FILTER\n" if pred_run_filter else "")+("#define PRED_PACKED_POS\n" if pred_packed_pos else "")+f"#define PRED_INDEX_STRIDE {pred_index_stride}u\n"+(f"#define PRED_QUERY_TILES {pred_query_tiles}u\n" if pred_query_tiles else "")+("#define PRED_QUERY_LOCAL_HEADS\n" if pred_query_local_heads else "")+source
+        assert not pred_query_tiles or (pred_separate and local and history+(4*(1<<pred_bits) if pred_query_local_heads else 0)<=65536)
+        assert not pred_query_local_heads or pred_query_tiles
+        assert not pred_packed_pos or (pred_separate and not pred_tag_first and not pred_vector)
+        assert pred_index_stride==1 or (pred_separate==1 and stride==pred_index_stride and history%stride==0)
+        assert not pred_run_filter or (predecessor and pred_separate==2 and stride==1)
+        assert not pred_chunk_scan or (predecessor and pred_bits>=7 and self.parts<=128)
+        assert not pred_tag_first or (predecessor and pred_separate)
         p=r.program(source)
         self.match=r.kernel(p,"match_parse")
         self.emit=r.kernel(p,"emit_blocks")
@@ -61,11 +70,11 @@ class Encoder:
         # Index+bucket counters are dead after query. Sequence scratch
         # and encoded slots are live together, but only after query.
         # The in-order queue enforces the lifetime boundary.
+        index_bytes=capacity*CHUNK*(2 if pred_packed_pos else 4)//pred_index_stride
         if alias_scratch:
             assert predecessor and pred_separate and split and not (pred_local or temporal)
             align=r.alignment()
             def aligned(n):return (n+align-1)//align*align
-            index_bytes=capacity*CHUNK*4
             ends_bytes=capacity*self.history_blocks*(1<<pred_bits)*4
             seq_bytes=capacity*CHUNK*2
             encoded_bytes=capacity*self.blocks_per_frame*self.slot
@@ -76,7 +85,7 @@ class Encoder:
             self.encoded=r.subbuffer(scratch,aligned(seq_bytes),encoded_bytes)
         if split:
             self.find=r.kernel(p,"find_temporal" if temporal else "build_predecessors" if pred_separate else "find_predecessors" if predecessor else "find_candidates")
-            if predecessor and not alias_scratch:self.index=r.buffer(4 if pred_local or temporal else capacity*CHUNK*4)
+            if predecessor and not alias_scratch:self.index=r.buffer(4 if pred_local or temporal else index_bytes)
             if pred_separate:
                 self.query=r.kernel(p,"query_predecessors")
                 if not alias_scratch:self.ends=r.buffer(capacity*self.history_blocks*(1<<pred_bits)*4)
@@ -134,7 +143,7 @@ class Encoder:
             end_args=(P(self.ends),) if self.pred_separate else ()
             r.run(self.find,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.candidates),*index_args,U(self.stride),*end_args)
             if self.pred_separate:
-                r.run(self.query,(count*CHUNK+127)//128,128,P(self.input),P(self.sizes),P(self.candidates),P(self.index),P(self.ends),U(count*CHUNK))
+                r.run(self.query,count*self.history_blocks*self.pred_query_tiles if self.pred_query_tiles else (count*CHUNK+127)//128,128,P(self.input),P(self.sizes),P(self.candidates),P(self.index),P(self.ends),U(count*CHUNK))
             r.run(self.parse,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.candidates),P(self.seq),P(self.counts),U(count*self.blocks_per_frame))
         else:
             r.run(self.match,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.seq),P(self.counts),U(self.stride))

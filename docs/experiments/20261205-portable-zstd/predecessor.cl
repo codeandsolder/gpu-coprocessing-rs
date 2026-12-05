@@ -3,12 +3,21 @@
 // Candidate width is bounded for highly repetitive or adversarial buckets.
 #ifdef PREDECESSOR
 #define PB (1u << PRED_BITS)
+#ifndef PRED_INDEX_STRIDE
+#define PRED_INDEX_STRIDE 1u
+#endif
+#define INDEX_SLOTS ((BLOCK+PRED_INDEX_STRIDE-1u)/PRED_INDEX_STRIDE)
+#ifdef PRED_PACKED_POS
+typedef ushort pred_entry;
+#else
+typedef uint pred_entry;
+#endif
 inline uint pred_hash(uint v){
     v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;return v^(v>>16);
 }
 #ifdef PRED_SEPARATE
 __kernel void build_predecessors(__global const uchar *input,__global const uint *sizes,
-                                __global ushort *candidates,__global uint *scratch,
+                                __global ushort *candidates,__global pred_entry *scratch,
                                 uint stride,__global uint *ends){
 #else
 __kernel void find_predecessors(__global const uchar *input,__global const uint *sizes,
@@ -32,21 +41,59 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
     __local ushort index[BLOCK];
 #endif
 #else
+#ifdef PRED_SEPARATE
+    __global pred_entry *index=scratch+block*INDEX_SLOTS;
+#else
     __global uint *index=scratch+block*BLOCK;
+#endif
 #endif
     for(uint i=lane;i<PB;i+=width)heads[i]=0;
     barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef PRED_RUN_FILTER
+#define NEAR(p,v) ((p)>=1u&&MATCH_LOAD((p)-1u)==(v)?1u:(p)>=2u&&MATCH_LOAD((p)-2u)==(v)?2u:(p)>=3u&&MATCH_LOAD((p)-3u)==(v)?3u:(p)>=4u&&MATCH_LOAD((p)-4u)==(v)?4u:(p)>=8u&&MATCH_LOAD((p)-8u)==(v)?8u:0u)
+#endif
     for(uint p=lane*stride;p+4<=n;p+=width*stride){
         uint v=MATCH_LOAD(p);
+#ifdef PRED_RUN_FILTER
+        uint near=NEAR(p,v);
+        if(near){out[p]=(ushort)near;continue;}
+#else
         if(p>=stride&&MATCH_LOAD(p-stride)==v){
 #if defined(PRED_SORT) || defined(PRED_SEPARATE)
             out[p]=(ushort)stride;
 #endif
             continue;
         }
+#endif
         atomic_inc((volatile __local uint*)&heads[pred_hash(v)&(PB-1)]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+#ifdef PRED_CHUNK_SCAN
+    // Each lane owns contiguous buckets, so only the lane totals
+    // need a cooperative scan. Bucket count is divisible by width.
+    __local uint lane_totals[128];
+    uint per=PB/width,first=lane*per,sum=0;
+    for(uint k=0;k<per;k++){
+        uint count=heads[first+k];heads[first+k]=sum;sum+=count;
+    }
+    lane_totals[lane]=sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=1;step<width;step*=2){
+        uint i=(lane+1)*step*2-1;
+        if(i<width)lane_totals[i]+=lane_totals[i-step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(!lane)lane_totals[width-1]=0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=width/2;step;step/=2){
+        uint i=(lane+1)*step*2-1;
+        if(i<width){uint t=lane_totals[i-step];lane_totals[i-step]=lane_totals[i];lane_totals[i]+=t;}
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    uint base=lane_totals[lane];
+    for(uint k=0;k<per;k++)heads[first+k]+=base;
+    barrier(CLK_LOCAL_MEM_FENCE);
+#else
     // Work-efficient Blelloch scan over bucket lengths.
     for(uint step=1;step<PB;step*=2){
         for(uint i=(lane+1)*step*2-1;i<PB;i+=width*step*2)heads[i]+=heads[i-step];
@@ -60,12 +107,17 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif
     for(uint p=lane*stride;p+4<=n;p+=width*stride){
         uint v=MATCH_LOAD(p);
+#ifdef PRED_RUN_FILTER
+        if(NEAR(p,v))continue;
+#else
         if(p>=stride&&MATCH_LOAD(p-stride)==v)continue;
+#endif
         uint h=pred_hash(v);
         uint at=atomic_inc((volatile __local uint*)&heads[h&(PB-1)]);
-#if defined(PRED_LOCAL) && !defined(PRED_SORT) && !defined(PRED_TAGGED)
+#if (defined(PRED_LOCAL) && !defined(PRED_SORT) && !defined(PRED_TAGGED)) || defined(PRED_PACKED_POS)
         index[at]=(ushort)p;
 #else
         index[at]=(h&0xffff0000u)|p;
@@ -137,17 +189,45 @@ __kernel void find_predecessors(__global const uchar *input,__global const uint 
         out[at]=(ushort)(best==0xffffffffu?0u:at-best);
     }
 #endif // PRED_SEPARATE
+#ifdef PRED_RUN_FILTER
+#undef NEAR
+#endif
 }
 #ifdef PRED_SEPARATE
 __kernel void query_predecessors(__global const uchar *input,__global const uint *sizes,
-                                 __global ushort *candidates,__global const uint *scratch,
+                                 __global ushort *candidates,__global const pred_entry *scratch,
                                  __global const uint *ends,uint total){
+#ifdef PRED_QUERY_TILES
+    uint group=get_group_id(0),lane=get_local_id(0),width=get_local_size(0);
+    uint block=group/PRED_QUERY_TILES,tile=group%PRED_QUERY_TILES;
+#else
     uint i=get_global_id(0);
     if(i>=total)return;
-    uint block=i/BLOCK,k=i%BLOCK,frame=block/BLOCKS,begin=(block%BLOCKS)*BLOCK;
+    uint block=i/BLOCK;
+#endif
+    uint frame=block/BLOCKS,begin=(block%BLOCKS)*BLOCK;
     uint n=min(BLOCK,sizes[frame]>begin?sizes[frame]-begin:0u);
     __global const uchar *src=input+frame*FRAME+begin;
-    __global const uint *index=scratch+block*BLOCK,*heads=ends+block*PB;
+    __global const pred_entry *index=scratch+block*INDEX_SLOTS;
+#ifdef PRED_QUERY_TILES
+    __local uint local_src[BLOCK/4];
+    for(uint i=lane;i<BLOCK/4;i+=width)local_src[i]=((__global const uint*)src)[i];
+#ifdef PRED_QUERY_LOCAL_HEADS
+    __local uint local_heads[PB];
+    for(uint i=lane;i<PB;i+=width)local_heads[i]=ends[block*PB+i];
+    __local const uint *heads=local_heads;
+#else
+    __global const uint *heads=ends+block*PB;
+#endif
+    barrier(CLK_LOCAL_MEM_FENCE);
+#define QUERY_LOAD(p) local_load4(local_src,p)
+    for(uint k=tile*width+lane;k<BLOCK;k+=PRED_QUERY_TILES*width){
+#else
+    __global const uint *heads=ends+block*PB;
+#define QUERY_LOAD(p) load4(src,p)
+    uint k=i%BLOCK;
+    {
+#endif
 #ifdef PRED_BUCKET_ORDER
     if(k>=heads[PB-1])return;
     uint at=index[k]&65535u;
@@ -155,13 +235,48 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
     uint at=k;
     if(at+4>n)return;
 #endif
-    uint v=load4(src,at),best=0xffffffffu;
-    if(at>=1&&load4(src,at-1)==v)best=at-1;
-    else if(at>=2&&load4(src,at-2)==v)best=at-2;
-    else if(at>=3&&load4(src,at-3)==v)best=at-3;
-    else if(at>=4&&load4(src,at-4)==v)best=at-4;
-    else if(at>=8&&load4(src,at-8)==v)best=at-8;
-    else{
+#ifdef PRED_TAG_FIRST
+    // A fingerprint narrows candidates, but can never authorize a match.
+    // First reduce to the latest earlier position by tag alone; normally
+    // one exact source load suffices. Rare tag collisions trigger a
+    // bounded exact fallback over the same sampled positions.
+    uint v=QUERY_LOAD(at),best=0xffffffffu;
+    uint h=pred_hash(v),bucket=h&(PB-1);
+    uint lo=bucket?heads[bucket-1]:0,hi=heads[bucket];
+    uint step=max(1u,(hi-lo+PRED_LIMIT-1)/PRED_LIMIT);
+    uint latest=0;
+    for(uint j=lo;j<hi;j+=step){
+        uint entry=index[j],p=entry&65535u;
+        if((entry&0xffff0000u)==(h&0xffff0000u)&&p<at)latest=max(latest,p+1u);
+    }
+    if(latest){
+        if(QUERY_LOAD(latest-1u)==v)best=latest-1u;
+        else for(uint j=lo;j<hi;j+=step){
+            uint entry=index[j],p=entry&65535u;
+            if((entry&0xffff0000u)==(h&0xffff0000u)&&p<latest-1u&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
+        }
+    }
+#ifndef PRED_RUN_FILTER
+    // Preserve nearby run shortcuts when they improve the selected
+    // predecessor. A nearer exact match is always legal.
+    uint distance=best==0xffffffffu?0xffffffffu:at-best;
+    if(distance>1&&at>=1&&QUERY_LOAD(at-1)==v)best=at-1;
+    else if(distance>2&&at>=2&&QUERY_LOAD(at-2)==v)best=at-2;
+    else if(distance>3&&at>=3&&QUERY_LOAD(at-3)==v)best=at-3;
+    else if(distance>4&&at>=4&&QUERY_LOAD(at-4)==v)best=at-4;
+    else if(distance>8&&at>=8&&QUERY_LOAD(at-8)==v)best=at-8;
+#endif
+#else
+    uint v=QUERY_LOAD(at),best=0xffffffffu;
+#ifndef PRED_RUN_FILTER
+    if(at>=1&&QUERY_LOAD(at-1)==v)best=at-1;
+    else if(at>=2&&QUERY_LOAD(at-2)==v)best=at-2;
+    else if(at>=3&&QUERY_LOAD(at-3)==v)best=at-3;
+    else if(at>=4&&QUERY_LOAD(at-4)==v)best=at-4;
+    else if(at>=8&&QUERY_LOAD(at-8)==v)best=at-8;
+    else
+#endif
+    {
         uint h=pred_hash(v),bucket=h&(PB-1);
         uint lo=bucket?heads[bucket-1]:0,hi=heads[bucket];
         uint step=max(1u,(hi-lo+PRED_LIMIT-1)/PRED_LIMIT);
@@ -178,18 +293,23 @@ __kernel void query_predecessors(__global const uchar *input,__global const uint
                 if(!any(valid))continue;
                 for(uint k=0;k<4;k++){
                     uint p=positions[k];
-                    if(valid[k]&&(best==0xffffffffu||p>best)&&load4(src,p)==v)best=p;
+                    if(valid[k]&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
                 }
             }
         }
 #endif
         for(;j<hi;j+=step){
             uint entry=index[j],p=entry&65535u;
+#ifndef PRED_PACKED_POS
             if((entry&0xffff0000u)!=(h&0xffff0000u))continue;
-            if(p<at&&(best==0xffffffffu||p>best)&&load4(src,p)==v)best=p;
+#endif
+            if(p<at&&(best==0xffffffffu||p>best)&&QUERY_LOAD(p)==v)best=p;
         }
     }
+#endif
     candidates[block*BLOCK+at]=(ushort)(best==0xffffffffu?0u:at-best);
+    }
+#undef QUERY_LOAD
 }
 #endif
 
