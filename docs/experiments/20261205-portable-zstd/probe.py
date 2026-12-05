@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0,runtime_factory=Runtime):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -37,7 +37,7 @@ class Encoder:
         self.reuse_huf=reuse_huf
         self.adaptive_huffman=adaptive_huffman
         self.adaptive_fse=adaptive_fse
-        self.r=Runtime(profile)
+        self.r=runtime_factory(profile)
         r=self.r
         source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+("#define ADAPT_FSE\n" if adaptive_fse else "")+((f"#define ORDERED_BUCKETS {ordered_buckets}u\n") if ordered_buckets else "")+((f"#define PREDECESSOR\n#define PRED_BITS {pred_bits}u\n#define PRED_LIMIT {pred_limit}u\n"+("#define PRED_LOCAL\n" if pred_local else "")+("#define PRED_TAGGED\n" if pred_tagged else "")+(f"#define PRED_SORT {pred_sort}u\n" if pred_sort else "")) if predecessor else "")+((f"#define TEMPORAL {temporal}u\n") if temporal else "")+(("#define PRED_SEPARATE\n"+("#define PRED_BUCKET_ORDER\n" if pred_separate==2 else "")) if pred_separate else "")+("#define PRED_VECTOR\n" if pred_vector else "")+("#define CAS_OUTPUT\n" if cas_output else "")+((f"#define PARALLEL_PACK\n#define PACK_LANES {parallel_pack}u\n") if parallel_pack else "")+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
         source=source.replace('#include "adaptive_fse.cl"',Path(__file__).with_name("adaptive_fse.cl").read_text())

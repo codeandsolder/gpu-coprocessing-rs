@@ -1,0 +1,4 @@
+mode,round,input_bytes,ingress_ms,gpu_and_meta_ms,output_acquire_ms,egress_ms,wall_ms,cpu_ms,stored_bytes,native_ms,import_retire_ms
+svm,0,2114576,8.6012,23.4199,1.934,1.4557,35.4109,10.5868,1548119,17.5545,0
+svm,1,2114576,6.9651,26.4567,2.5123,2.1621,38.0962,8.3666,1548119,21.5287,0
+svm,2,2114576,11.1107,24.64,2.4783,1.6568,39.8858,8.6822,1548119,20.2323,0

@@ -416,3 +416,79 @@ about unpatched libclc persists.
 ### SVM follow-up
 
 Renoir Rusticl reports coarse-grained buffer SVM, but no fine-grained buffer or system SVM. svm_probe.py verifies 32 MiB CPU-written data transformed in place through a single clSVMAlloc pointer, six rounds, zero explicit clEnqueueWriteBuffer/ReadBuffer calls. Median ownership release + XOR kernel + host acquire 16.211 ms on this run. This demonstrates shared-pointer functionality, not proof of no hidden driver migration/copy. Next test full encoder using SVM-backed ingress and egress, producer reads directly into mapped input, and event-controlled ownership; compare against ordinary buffers, CL_MEM_USE_HOST_PTR and prior CL_MEM_ALLOC_HOST_PTR.
+
+### File-backed ingress and egress experiment
+
+`zero_copy_cas.py` compares the same full GPU BLAKE3 + Zstd + raw
+frame bypass + physical CAS serialization pipeline across seven
+ordinary/mapped configurations plus experimental coarse SVM. All
+input files are immutable, page-cache-warm toolchain corpus files;
+output is an anonymous Linux memfd. This is a real file-descriptor
+handoff benchmark, not disk persistence or network throughput.
+
+- copy: readinto host staging, explicit bulk WriteBuffer/ReadBuffer,
+  write physical bytes to memfd.
+- alloc/use: readinto mapped ALLOC_HOST_PTR or anonymous USE_HOST_PTR
+  input, map exact packed output, write to memfd.
+- file: anonymous USE_HOST_PTR mapped input; output USE_HOST_PTR
+  imports a shared memfd mapping. The mapped pointer equals the original
+  file mapping. Read exact extent from the fd while host owns the mapping,
+  outside the timer for independent verification. No userspace output write.
+- mmap: reserve a contiguous anonymous virtual address range, overlay
+  each immutable input file privately at its padded 256 KiB frame offset,
+  keep zero-backed tail pages; import read-only via USE_HOST_PTR. No
+  userspace input copy or output write. Retire import after completion.
+- file-full/mmap-full: asynchronously read small metadata and digests,
+  then one full-capacity blocking output map instead of separate fences.
+  Full map acquisition is counted in gpu_and_meta_ms rather than
+  output_acquire_ms. Full-range map can be slower on drivers that stage.
+
+Seven alternating timed rounds, 25,165,824 bytes / 33 objects / 113 frames
+(`results/zero-copy-final.csv`); medians:
+
+| Mode | Wall ms | CPU ms | MB/s | Ingress ms |
+|---|---:|---:|---:|---:|
+| copy | 149.918 | 16.500 | 167.86 | 13.523 |
+| alloc | 134.270 | 16.709 | 187.43 | 14.005 |
+| use | 130.096 | 17.582 | 193.44 | 13.381 |
+| file | 125.770 | 14.056 | 200.09 | 13.294 |
+| file-full | 131.246 | 15.224 | 191.75 | 15.028 |
+| mmap | 134.913 | 10.008 | 186.53 | 8.303 |
+| mmap-full | 122.840 | 11.024 | 204.87 | 7.206 |
+
+File-backed output eliminates one userspace payload write. Both
+file-backed input/output modes eliminate explicit bulk OpenCL transfers
+and userspace payload copies, but the OpenCL API permits hidden driver
+staging or pin/COW operations. The equality of output mapping address
+is not a physical-page-identity guarantee. Host load remains variable;
+the strongest result is lower CPU and ingress overhead, not a universal
+wall speedup. `mmap-full` includes median 1.030 ms input import retirement.
+The file backing remains alive until OpenCL releases it; input mapping
+is retired only after queue quiescence. Explicit small metadata and digest
+transfers remain. Verification excludes the independent fd read/decode/hash
+from timing. Kernel timing includes BLAKE3, match, entropy, pack.
+
+Coarse SVM: initial WRITE_INVALIDATE map experiment returned incorrect
+plaintext, ordinary WRITE map completed 7-round persistent arenas twice,
+including full corpus verification. A fresh-context-after-teardown run
+segfaulted in libdrm_amdgpu amdgpu_va_get_start_addr from Rusticl
+clCreateBuffer, even after releasing kernels before freeing SVM.
+Persistent-context matched sequential sweep: SVM 140.880 ms / 24.204 ms CPU,
+ordinary 132.673 / 17.101, USE_HOST_PTR 128.231 / 16.698. Another heavily
+loaded persistent SVM sweep median 337.333 ms. Keep SVM experimental;
+file-backed imports are more attractive. Boundary set contains 29 objects
+(including zero, page, BLAKE3, frame and multi-frame tails, random and zero
+data); all seven non-SVM modes and persistent SVM pass.
+
+Reproduce with exact corpus from manifest, and use an isolated directory
+for boundary fixtures:
+
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 zero_copy_cas.py CORPUS --rounds 7 --modes copy alloc use file mmap file-full mmap-full
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 zero_copy_cas.py BOUNDARY --boundary --rounds 1 --modes copy alloc use file mmap file-full mmap-full
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 zero_copy_cas.py CORPUS --rounds 7 --modes svm --reuse
+
+Next: direct file-to-socket/storage ownership lease (exact output ranges),
+native Vulkan external-host-memory import with explicit memory type and
+page-pinning evidence, compare persistent import/registration overhead,
+and add mixed CPU/iGPU admission measurements. Do not activate SVM or
+assume file import avoids all memory traffic in production.
