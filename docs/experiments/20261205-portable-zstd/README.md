@@ -700,3 +700,63 @@ Reproduce in the experiment directory with an existing build dir:
 The C/Python native runtime is a research harness, not a replacement
 for the production Rust scheduler. Native Vulkan integration will need
 proper Rust-owned memfd/DMA-BUF leases and budgeted allocation accounting.
+
+#### Second Renoir and mixed scheduling
+
+Asus RADV 26.2.6 independently passed the full 33-file manifest corpus
+(verified SHA-256 reconstructed from the transferred concatenation).
+Identical native helper built via Acer's managed compiler, clspv archive
+hash verified on both hosts. Two rotating repeats, two measured runs
+each, 20 timed full corpus trials:
+
+| Mode | Wall ms | Process CPU ms | Sender CPU ms |
+|---|---:|---:|---:|
+| CPU direct memfd sendfile | 62.223 | 62.088 | 59.802 |
+| Vulkan native sendmsg | 81.065 | 13.196 | 10.730 |
+| Vulkan DMA both sendfile | 80.444 | 12.530 | 9.348 |
+| Vulkan DMA output sendfile | 85.541 | 11.339 | 8.306 |
+| Vulkan direct objects DMA sendfile | 119.431 | 20.397 | 17.630 |
+
+Native DMA both is 313 MB/s on this host; 79.8% less process CPU
+than CPU-only, 29.3% longer wall and 25.6% larger representation.
+Transport sender CPU 1.889 ms vs 3.782 ms native sendmsg, with
+different allocation and comparable payload. Direct object assembly
+not preferred at this load.
+
+`mixed_vulkan.py` partitions whole objects deterministically by size
+without selecting on compressibility; separate persistent CPU/GPU
+workers have warmed arenas and separate local TCP connections.
+CPU-only and mixed trials alternate. Coordinator starts both lanes
+with a GO barrier and measures the maximum completion timestamp;
+only after all lanes finish does independent verification start.
+This avoids verification work contaminating concurrent compute.
+Both workers must pass before any measured row is accepted.
+Acer 5 pairs per share, Asus 7 pairs per share:
+
+| Host | Actual GPU byte share | CPU-only median wall ms | Mixed median wall ms | CPU-only / mixed CPU ms | Median paired throughput change | Stored bytes change |
+|---|---:|---:|---:|---:|---:|---:|
+| Acer | 12.4% | 142.68 | 144.94 | 99.19 / 93.04 | +20.0% | +3.56% |
+| Acer | 20.7% | 125.47 | 146.66 | 97.93 / 86.24 | -13.8% | +4.83% |
+| Acer | 30.0% | 143.38 | 200.75 | 99.36 / 72.54 | -28.5% | +8.07% |
+| Acer | 40.0% | 170.53 | 251.94 | 100.03 / 68.65 | -32.3% | +8.94% |
+| Asus | 12.4% | 87.22 | 91.30 | 86.69 / 85.45 | +7.7% | +3.56% |
+| Asus | 20.7% | 65.69 | 53.19 | 65.45 / 56.72 | +18.7% | +4.83% |
+| Asus | 30.0% | 85.85 | 83.28 | 85.60 / 78.53 | +2.2% | +8.07% |
+| Asus | 40.0% | 80.91 | 88.27 | 80.65 / 56.77 | -9.2% | +8.94% |
+
+Median of paired ratios is intentionally distinct from the ratio
+of medians; highly variable loaded-host performance explains
+differences (especially Acer 12.4%). 48 paired full corpus
+measurements (96 timed CPU-only/mixed executions) all passed.
+Asus 20.7% is promising, not a universal static policy.
+Use measured shared CPU/GPU service and bandwidth contention,
+size-aware deadlines and CPU headroom. Next work should lower
+match-index memory traffic, implement budgeted native Rust DMA-BUF
+ownership leases and validate real CAS reader/transport before
+production. Test 64 KiB history in mixed workloads to improve ratio.
+
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 mixed_vulkan.py CORPUS BUILD BUILD/clspv-main-20261124/bin/clspv results/vulkan-mixed.csv --rounds 7 --fractions 0.1 0.2 0.3 0.4
+
+The compiler executable and native helper remain in the scoped build
+directory for continued experimentation; downloaded tarballs and
+redundant concatenated corpus/debug fixtures can be discarded.

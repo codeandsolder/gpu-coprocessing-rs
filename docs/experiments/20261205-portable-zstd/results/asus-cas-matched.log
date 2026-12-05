@@ -1,0 +1,28 @@
+
+cpu repeat=0
+
+vk-native repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma-output repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-direct repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+cpu repeat=1
+
+vk-direct repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma-output repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-native repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
