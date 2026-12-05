@@ -388,7 +388,7 @@ Final five-round full object sweep (cas-pack-parallel-*.csv):
 Parallel mode reduces process CPU by 35.1%/47.8% and wall by
 13.1%/7.0% relative to host serialization/hash in this sweep. Not a
 universal wall speedup; heavily loaded sweep showed near-neutral
-wall time. All 87 timed full CAS corpus executions across initial,
+wall time. All 92 timed full CAS corpus executions across initial,
 direct and final sweeps independently parsed and verified against
 original bytes and BLAKE3; 4 raw/109 compressed frames at 16 KiB,
 3 raw/110 compressed at 64 KiB. 26 boundary objects include empty,
