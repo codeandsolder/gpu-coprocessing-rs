@@ -59,7 +59,7 @@ def verify(objects,physical,digests):
     return raw_count,compressed_count
 
 class Cas:
-    def __init__(self,enc,h):
+    def __init__(self,enc,h,output_factory=None):
         self.enc=enc;self.h=h
         r=enc.r;cap=enc.capacity
         p=r.program(Path(__file__).with_name('cas_pack.cl').read_text())
@@ -69,8 +69,9 @@ class Cas:
         self.meta=r.buffer(cap*8)
         # Sequence scratch is dead after the frame-pack kernel. Its
         # 2N capacity covers canonical object headers and raw data.
-        self.output=enc.seq
-        self.host=C.create_string_buffer(cap*(CHUNK+48))
+        self.output_capacity=cap*(CHUNK+48)
+        self.output=output_factory(r,self.output_capacity) if output_factory else enc.seq
+        self.host=None if output_factory else C.create_string_buffer(self.output_capacity)
         self.hmeta=(U*(cap*2))()
     def enqueue(self,objects):
         r=self.enc.r
@@ -84,7 +85,8 @@ class Cas:
         r=self.enc.r
         r.get(self.meta,self.hmeta,objects*8)
         total=max(self.hmeta[i*2]+self.hmeta[i*2+1] for i in range(objects))
-        assert total<=len(self.host)
+        assert total<=self.output_capacity
+        if self.host is None:self.host=C.create_string_buffer(self.output_capacity)
         r.get(self.output,self.host,total)
         if r.profile:r.collect_profile()
         return [C.string_at(C.addressof(self.host)+self.hmeta[i*2],self.hmeta[i*2+1]) for i in range(objects)]

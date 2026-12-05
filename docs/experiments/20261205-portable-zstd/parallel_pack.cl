@@ -22,7 +22,15 @@ inline uchar packed_block_byte(uint f,uint i,uint j,uint n,
                                 __global const uint *bs){
     if(j<3)return (uchar)(block_header(f,i,n,bs)>>(8*j));
     uint c=bs[f*OUT_BLOCKS+i];
-    return c?encoded[(f*OUT_BLOCKS+i)*SLOT+j-3]:input[f*FRAME+i*SEG+j-3];
+    uint encoded_at=(f*OUT_BLOCKS+i)*SLOT+j-3, input_at=f*FRAME+i*SEG+j-3;
+    // Read one aligned word from the selected buffer; no cross-descriptor
+    // pointer PHI and no unaligned byte-addressed buffer access.
+    if(c){
+        uint v=((__global const uint*)encoded)[encoded_at>>2];
+        return (uchar)(v>>((encoded_at&3u)*8u));
+    }
+    uint v=((__global const uint*)input)[input_at>>2];
+    return (uchar)(v>>((input_at&3u)*8u));
 }
 inline uchar packed_prefix_byte(uint n,uint physical,uint j){
 #ifdef CAS_OUTPUT
@@ -102,12 +110,15 @@ __kernel void parallel_pack_blocks(__global const uchar *input,__global const ui
 #endif
     uint start=offsets[b],len=block_payload(f,i,n,bs)+3u,end=start+len;
     uint c=bs[b];
-    __global const uchar *src=c?encoded+b*SLOT:input+f*FRAME+begin;
+
     // Words are owned by the block in which their first byte lies.
     // The final word may read up to three bytes of the next header.
     for(uint at=((start+3u)&~3u)+lane*4u;at<end;at+=PACK_LANES*4u){
         uint j=at-start,v=0;
-        if(j>=3&&j+4<=len)v=load4(src,j-3);
+        // Choose the loaded value, not a pointer spanning two distinct
+        // storage-buffer descriptors. This also exposes fixed aligned
+        // allocation bases to OpenCL-to-Vulkan compilers.
+        if(j>=3&&j+4<=len)v=c?load4(encoded,b*SLOT+j-3):load4(input,f*FRAME+begin+j-3);
         else for(uint k=0;k<4;k++){
             uint off=j+k;
             if(off<len)v|=(uint)packed_block_byte(f,i,off,n,input,encoded,bs)<<(8*k);

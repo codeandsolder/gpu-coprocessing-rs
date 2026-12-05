@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0,runtime_factory=Runtime):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0,predecessor=False,pred_bits=11,pred_limit=64,pred_local=False,pred_sort=0,pred_tagged=False,temporal=0,pred_separate=0,pred_vector=False,host_mode=0,alias_scratch=False,cas_output=False,direct_objects=False,parallel_pack=0,runtime_factory=Runtime,input_factory=None,frame_output_factory=None):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -93,16 +93,16 @@ class Encoder:
             # from the encoded blocks, which remain live.
             self.pack_offsets=self.seq
         if direct_objects:self.pack_objects=r.kernel(p,"pack_complete_objects")
-        self.input=r.buffer(capacity*CHUNK,flags=17 if host_mode==2 else 1)
+        self.input=input_factory(r,capacity*CHUNK) if input_factory else r.buffer(capacity*CHUNK,flags=17 if host_mode==2 else 1)
         self.sizes=r.buffer(capacity*4)
         if not alias_scratch:self.seq=r.buffer(capacity*CHUNK*2)
         self.counts=r.buffer(capacity*self.blocks_per_frame*4)
         if not alias_scratch:self.encoded=r.buffer(capacity*self.blocks_per_frame*self.slot)
         self.blocks=r.buffer(capacity*self.blocks_per_frame*4)
-        self.output=None if direct_objects else r.buffer(capacity*(CHUNK+3*self.blocks_per_frame+64),flags=17 if host_mode==2 else 1)
+        self.output_capacity=capacity*(CHUNK+3*self.blocks_per_frame+64)
+        self.output=None if direct_objects else frame_output_factory(r,self.output_capacity) if frame_output_factory else r.buffer(self.output_capacity,flags=17 if host_mode==2 else 1)
         self.meta=r.buffer(capacity*8)
         self.hmeta=(U*(capacity*2))()
-        self.output_capacity=capacity*(CHUNK+3*self.blocks_per_frame+64)
         self.output_host=None if host_mode==2 or direct_objects else C.create_string_buffer(self.output_capacity)
 
     def encode(self,frames):

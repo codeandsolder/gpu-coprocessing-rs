@@ -617,3 +617,86 @@ access, so no change needed for further native testing.
 References:
 - https://docs.vulkan.org/spec/latest/chapters/memory.html
 - https://android.googlesource.com/platform/external/libdrm/+/870942e56aac024da5e0a621275f6561a4ddab1b/amdgpu/amdgpu_bo.c
+
+### Full Vulkan Zstd + BLAKE3 + DMA-BUF pipeline
+
+Acer now has the narrow temporary ACL `u:jan:rw` on /dev/udmabuf,
+granted via the existing cold-storage root SSH route. Both 24 MiB
+DMA-BUF GPU transform buffers verified; median 4.458 ms wall, 69.7 µs
+process CPU. ACL may be lost if the device node is recreated.
+
+The existing OpenCL C kernels compile with clspv into Vulkan 1.2
+compatible SPIR-V, including encoder, BLAKE3 and object packing.
+No shader rewrite or OpenCL driver needed for execution. The research
+runtime uses reflected descriptor bindings and POD push constants,
+workgroup-size specialization, device-local scratch option, one
+command buffer/fence per complete batch, shader memory barriers and
+timestamp queries. DMA-BUF input/output are sealed memfd allocations
+imported into Vulkan and acquired/released with external queue-family
+barriers plus DMA_BUF_IOCTL_SYNC CPU access epochs. Output is sent
+directly from original memfd via sendfile, retained until receiver ACK.
+Input readinto still copies ordinary source-file contents into the
+persistent shared arena; no intermediate CPU/GPU payload transfer.
+
+Compiler: Compiler Explorer clspv-main-20261124 (LLVM 24.0.0git)
+archive SHA256 651eafe360f3738ab1b2545c218accf82deb2df10ebce6838ce390d474bc7188.
+Only clspv and clspv-reflection binaries are needed, plus spirv-opt,
+spirv-val, Vulkan headers/loader, and managed C compiler. Shaders
+are cached by compiler binary hash, flags and source. Reflection is
+generated before stripping nonsemantic instructions; SPIR-V validated.
+
+Initial Vulkan boundary sample passed but real file 0000.bin
+exposed corruption in parallel packing. Comparing the same encoded
+blocks with serial packing isolated the difference. Selecting a
+pointer across two storage buffer descriptors resulted in incorrect
+loads; explicit aligned word loads from each buffer with scalar
+selection repaired the bulk payload and boundary bytes. This is
+a measured compiler/runtime interaction, not a fully isolated upstream
+compiler bug. Both backends now match serial/parallel bytes on that
+object. Full corpus and 29-object boundary sample subsequently
+passed independently verified libzstd decode and BLAKE3 on Vulkan,
+including real output fd transport. Direct object packing and
+64 KiB history also passed boundary samples; 64 KiB not yet
+full-corpus benchmarked in this turn.
+
+Initial low-load 25.17 MB native GPU-only measurements (3 timed
+rounds each, verification reads excluded, no socket): native mapped
+103.20 ms, DMA-BUF both directions 104.62 ms, DMA-BUF + device-local
+scratch 100.54 ms, about 240–250 MB/s and 6.4–6.6 ms CPU.
+The initial runtime still allocated unused ordinary ingress buffers;
+subsequent version removes those and unnecessary output mirrors.
+
+Loaded-host matched loopback measurements (two rotating repetitions,
+two timed runs each, all 24 full corpus trials independently verified):
+
+| Mode | Wall ms | Process CPU ms | Sender CPU ms | Transport CPU ms |
+|---|---:|---:|---:|---:|
+| CPU Zstd1 + memfd sendfile | 115.315 | 97.469 | 94.515 | 0.894 |
+| OpenCL private + vmsplice | 426.326 | 17.880 | 11.802 | 1.101 |
+| Vulkan native + sendmsg | 344.829 | 17.877 | 14.594 | 4.272 |
+| Vulkan DMA both + sendfile | 362.336 | 15.100 | 11.631 | 1.090 |
+| Vulkan DMA output + sendfile | 358.116 | 14.566 | 10.999 | 1.271 |
+| Vulkan direct objects DMA + sendfile | 387.621 | 14.334 | 10.881 | 1.110 |
+
+CPU baseline uses independent canonical 256 KiB frames, reused
+libzstd context, BLAKE3, direct memfd compression/raw fallback
+and exact object range sendfile. GPU bytes ~11.87 MB vs CPU 9.45 MB
+(+25.6%). GPU reduces process CPU by ~85%, but under heavy host
+load wall is ~3.1x CPU-only. No production enablement. The loaded
+native GPU timestamp breakdown shows predecessor construction and
+query ~240–250 ms of ~340 ms; optimize matching and memory traffic,
+not the already inexpensive transport. Direct object pack saves
+29,976,640 logical reserved bytes (~28.59 MiB) but slower in this
+sweep. Measurements include local TCP ACK, not real LAN/NIC speed.
+
+Reproduce in the experiment directory with an existing build dir:
+
+    curl -fsSL https://s3.amazonaws.com/compiler-explorer/opt/clspv-main-20261124.tar.xz -o BUILD/compiler.tar.xz
+    tar -xJf BUILD/compiler.tar.xz -C BUILD --wildcards '*/bin/clspv' '*/bin/clspv-reflection'
+    cc -O2 -Wall -Wextra -Werror -fPIC -shared vulkan_cas_runtime.c -lvulkan -o BUILD/libvulkan_cas_runtime.so
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 vulkan_cas_probe.py CORPUS BUILD BUILD/clspv-main-20261124/bin/clspv --rounds 7 --modes dma-scratch --transport sendfile
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 matched_vulkan.py CORPUS BUILD BUILD/clspv-main-20261124/bin/clspv results/vulkan-cas-matched.csv --repeats 5
+
+The C/Python native runtime is a research harness, not a replacement
+for the production Rust scheduler. Native Vulkan integration will need
+proper Rust-owned memfd/DMA-BUF leases and budgeted allocation accounting.

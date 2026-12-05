@@ -1,0 +1,2 @@
+mode,round,input_bytes,wall_ms,cpu_ms,ingress_ms,gpu_ms,egress_ms,native_ms,stored_bytes,sender_cpu_ms,transport_ms,transport_sender_cpu_ms,reserved_bytes
+dma-scratch:sendfile,0,2114576,59.61927,3.5354,5.13466,53.50788,0.97673,51.88702,1548119,3.12398,0.79908,0.25847,82770468

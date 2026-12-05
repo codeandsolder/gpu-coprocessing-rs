@@ -1,0 +1,36 @@
+
+cpu repeat=0
+
+cl-private repeat=0
+=== Rusticl warning: Patched Mesa libclc not detected. Upstream libclc may contain known bugs or breaking changes and isn't guaranteed to work reliably. Please visit https://gitlab.freedesktop.org/karolherbst/mesa-libclc for more information. ===
+OpenCL device: AMD Radeon Graphics (radeonsi, renoir, ACO, DRM 3.64, 7.2.8-1-cachyos-server)
+
+vk-native repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma-output repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-direct repeat=0
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+cpu repeat=1
+
+vk-direct repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma-output repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-dma repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+vk-native repeat=1
+Vulkan device: AMD Radeon Graphics (RADV RENOIR)
+
+cl-private repeat=1
+=== Rusticl warning: Patched Mesa libclc not detected. Upstream libclc may contain known bugs or breaking changes and isn't guaranteed to work reliably. Please visit https://gitlab.freedesktop.org/karolherbst/mesa-libclc for more information. ===
+OpenCL device: AMD Radeon Graphics (radeonsi, renoir, ACO, DRM 3.64, 7.2.8-1-cachyos-server)
