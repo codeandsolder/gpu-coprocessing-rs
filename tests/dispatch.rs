@@ -1,8 +1,8 @@
 use gpu_coprocessing::{
     Error, Result,
     dispatch::{
-        EncodedFrame, Encoder, Executor, FrameResult, Kind, Limits, Profile, Request, Sample,
-        Worker,
+        EncodedFrame, Encoder, Executor, FrameResult, Kind, Limits, Placement, Profile, Request,
+        Sample, Worker,
     },
 };
 use std::{
@@ -50,7 +50,13 @@ fn worker(
     fail: bool,
 ) -> Result<Worker> {
     Ok(Worker {
-        kind,
+        placement: match kind {
+            Kind::Cpu => Placement::Cpu,
+            Kind::Gpu => Placement::Gpu {
+                device: 0,
+                shared: Vec::new(),
+            },
+        },
         profile: Profile::new(samples)?,
         factory: Box::new(move || Ok(Box::new(Mock { calls, gate, fail }))),
     })
@@ -213,7 +219,10 @@ fn optional_gpu_initialization_failure_leaves_cpu_path() -> Result<()> {
         vec![
             worker(Kind::Cpu, vec![sample(1, 1)], cpu, None, false)?,
             Worker {
-                kind: Kind::Gpu,
+                placement: Placement::Gpu {
+                    device: 0,
+                    shared: Vec::new(),
+                },
                 profile: Profile::new(vec![sample(1, 1)])?,
                 factory: Box::new(|| Err(Error::Unsupported)),
             },
@@ -292,4 +301,119 @@ fn faster_cpu_retirement_does_not_repeat_expensive_gpu_reviews() -> Result<()> {
     assert_eq!(stats.gpu_frames, 0);
     assert_eq!(stats.cpu_frames, 10);
     Ok(())
+}
+
+#[test]
+fn failed_gpu_frame_is_replayed_on_cpu_not_a_sibling_arena() -> Result<()> {
+    let (cpu, cpu_rx) = mpsc::channel();
+    let (fast, fast_rx) = mpsc::channel();
+    let (sibling, sibling_rx) = mpsc::channel();
+    let executor = Executor::new(
+        limits(),
+        vec![
+            worker(Kind::Cpu, vec![sample(1, 1000)], cpu, None, false)?,
+            worker(Kind::Gpu, vec![sample(1, 10)], fast, None, true)?,
+            worker(Kind::Gpu, vec![sample(1, 20)], sibling, None, false)?,
+        ],
+    )?;
+    let result = submit(&executor, vec![request(9, None)])?
+        .pop()
+        .ok_or(Error::Range)?;
+    assert_eq!(recv(&fast_rx)?, vec![9]);
+    assert_eq!(result.wait()?.kind, Kind::Cpu);
+    assert_eq!(recv(&cpu_rx)?, vec![9]);
+    assert!(sibling_rx.try_recv().is_err());
+    let stats = executor.statistics();
+    assert_eq!(stats.gpu_failures, 1);
+    assert_eq!(stats.cpu_frames, 1);
+    Ok(())
+}
+
+fn overlap_case(shared: Option<u64>, other_device: bool, expect_overlap: bool) -> Result<()> {
+    let (cpu, cpu_rx) = mpsc::channel();
+    let (fast, fast_rx) = mpsc::channel();
+    let (release_fast, gate_fast) = mpsc::channel();
+    let (sibling, sibling_rx) = mpsc::channel();
+    let (release_sibling, gate_sibling) = mpsc::channel();
+    let mut a = worker(
+        Kind::Gpu,
+        vec![sample(1, 100)],
+        fast,
+        Some(gate_fast),
+        false,
+    )?;
+    let mut b = worker(
+        Kind::Gpu,
+        vec![sample(1, 200)],
+        sibling,
+        Some(gate_sibling),
+        false,
+    )?;
+    let shared = shared
+        .map(|ms| Profile::new(vec![sample(1, ms)]))
+        .transpose()?
+        .into_iter()
+        .collect::<Vec<_>>();
+    a.placement = Placement::Gpu {
+        device: 0,
+        shared: shared.clone(),
+    };
+    b.placement = Placement::Gpu {
+        device: usize::from(other_device),
+        shared,
+    };
+    let executor = Executor::new(
+        limits(),
+        vec![
+            worker(Kind::Cpu, vec![sample(1, 4000)], cpu, None, false)?,
+            a,
+            b,
+        ],
+    )?;
+    let first = submit(
+        &executor,
+        vec![request(1, Some(Instant::now() + Duration::from_secs(2)))],
+    )?
+    .pop()
+    .ok_or(Error::Range)?;
+    assert_eq!(recv(&fast_rx)?, vec![1]);
+    let second = submit(&executor, vec![request(2, None)])?
+        .pop()
+        .ok_or(Error::Range)?;
+    if expect_overlap {
+        assert_eq!(recv(&sibling_rx)?, vec![2]);
+        assert_eq!(
+            executor.statistics().peak_gpu_parallelism,
+            if other_device { 1 } else { 2 }
+        );
+        release_sibling.send(()).map_err(|_| Error::Closed)?;
+        assert_eq!(second.wait()?.kind, Kind::Gpu);
+    } else {
+        assert_eq!(recv(&cpu_rx)?, vec![2]);
+        assert!(sibling_rx.try_recv().is_err());
+        assert_eq!(second.wait()?.kind, Kind::Cpu);
+    }
+    release_fast.send(()).map_err(|_| Error::Closed)?;
+    assert_eq!(first.wait()?.kind, Kind::Gpu);
+    assert_eq!(
+        executor.statistics().shared_gpu_batches,
+        if expect_overlap && !other_device {
+            2
+        } else {
+            0
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn uncalibrated_and_deadline_conflicting_overlap_is_not_admitted() -> Result<()> {
+    overlap_case(None, false, false)?;
+    overlap_case(Some(3000), false, false)
+}
+
+#[test]
+fn calibrated_overlap_and_independent_devices_remain_eligible() -> Result<()> {
+    overlap_case(Some(300), false, true)?;
+    overlap_case(None, true, true)
 }
