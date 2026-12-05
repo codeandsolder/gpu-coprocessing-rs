@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False,huffman=False,reuse_huf=False,two_hashes=False,repeat_offsets=False,open_hash=False,adaptive_huffman=False,long_hash=False,recent_match=False,position_banks=1,hash_probes=8,adaptive_fse=False,profile=False,ordered_buckets=0):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -28,12 +28,22 @@ class Encoder:
         self.parallel_layout=parallel_layout
         self.reuse_huf=reuse_huf
         self.adaptive_huffman=adaptive_huffman
-        self.r=Runtime()
+        self.adaptive_fse=adaptive_fse
+        self.r=Runtime(profile)
         r=self.r
-        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
+        source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+("#define TWO_HASHES\n" if two_hashes else "")+("#define REPEAT_OFFSETS\n" if repeat_offsets else "")+("#define OPEN_HASH\n" if open_hash else "")+("#define LONG_HASH\n" if long_hash else "")+("#define RECENT_MATCH\n" if recent_match else "")+((f"#define POSITION_BANKS {position_banks}u\n") if position_banks>1 else "")+f"#define HASH_PROBES {hash_probes}u\n"+("#define ADAPT_FSE\n" if adaptive_fse else "")+((f"#define ORDERED_BUCKETS {ordered_buckets}u\n") if ordered_buckets else "")+generate()+("#define STATIC_HUF\n"+huffman_source() if huffman else "")+("#define ADAPT_HUF\n"+huffman_bank_source() if adaptive_huffman else "")+("#define REUSE_HUF\n" if reuse_huf else "")+Path(__file__).with_name("encoder.cl").read_text()
+        source=source.replace('#include "adaptive_fse.cl"',Path(__file__).with_name("adaptive_fse.cl").read_text())
         p=r.program(source)
         self.match=r.kernel(p,"match_parse")
         self.emit=r.kernel(p,"emit_blocks")
+        if adaptive_fse:
+            self.prepare_fse=r.kernel(p,"prepare_fse")
+            self.install_fse=r.kernel(p,"install_fse")
+            self.fse_states=r.buffer(capacity*3*64*4)
+            self.fse_transforms=r.buffer(capacity*3*53*8)
+            self.fse_headers=r.buffer(capacity*3*64)
+            self.fse_sizes=r.buffer(capacity*3*4)
+            self.fse_modes=r.buffer(capacity*self.blocks_per_frame*4)
         if adaptive_huffman:
             self.choose=r.kernel(p,"choose_huffman")
             self.choices=r.buffer(capacity*4)
@@ -72,7 +82,12 @@ class Encoder:
         if self.adaptive_huffman:
             r.run(self.choose,count,128,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.choices))
             huf_args=(P(self.choices),)
-        r.run(self.emit,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.encoded),P(self.blocks),U(count*self.blocks_per_frame),*huf_args)
+        fse_args=()
+        if self.adaptive_fse:
+            r.run(self.prepare_fse,count,128,P(self.sizes),P(self.seq),P(self.counts),P(self.fse_states),P(self.fse_transforms),P(self.fse_headers),P(self.fse_sizes))
+            fse_args=(P(self.fse_states),P(self.fse_transforms),P(self.fse_sizes),P(self.fse_modes))
+        r.run(self.emit,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.encoded),P(self.blocks),U(count*self.blocks_per_frame),*huf_args,*fse_args)
+        if self.adaptive_fse:r.run(self.install_fse,count,128,P(self.sizes),P(self.blocks),P(self.encoded),P(self.fse_modes),P(self.fse_headers),P(self.fse_sizes))
         if self.reuse_huf:r.run(self.install,count,128,P(self.sizes),P(self.blocks),P(self.encoded),*huf_args)
         if self.parallel_layout:
             r.run(self.measure,count,128,P(self.sizes),P(self.blocks),P(self.meta))
@@ -84,7 +99,8 @@ class Encoder:
         total=max(self.hmeta[2*i]+self.hmeta[2*i+1] for i in range(count))
         assert total<=len(self.output_host)
         r.get(self.output,self.output_host,total)
-        raw=self.output_host.raw[:total]
+        if r.profile:r.collect_profile()
+        raw=C.string_at(self.output_host,total)
         out=[]
         for i in range(count):
             base,n=self.hmeta[2*i:2*i+2]
@@ -140,17 +156,21 @@ def main():
     p.add_argument("--recent-match",action="store_true")
     p.add_argument("--position-banks",type=int,choices=(1,2,4,8),default=1)
     p.add_argument("--hash-probes",type=int,choices=(1,2,4,8,16),default=8)
+    p.add_argument("--adaptive-fse",action="store_true")
+    p.add_argument("--ordered-buckets",type=int,choices=(0,1,2,4,8),default=0)
     p.add_argument("--rounds",type=int,default=5)
     p.add_argument("--verify-only",action="store_true")
     args=p.parse_args()
-    if args.long_hash or args.position_banks>1:args.open_hash=True
+    if args.long_hash or args.position_banks>1 or args.ordered_buckets:args.open_hash=True
+    assert not (args.ordered_buckets and (args.position_banks>1 or args.long_hash))
     assert not (args.split and (args.long_hash or args.recent_match))
+    if args.adaptive_fse:args.repeat_offsets=True
     if args.adaptive_huffman:args.reuse_huf=True
     if args.reuse_huf:args.huffman=True
     assert 0<args.capacity<=512 and args.stride in (1,2,4,8) and args.segment in (256,512,1024,2048,4096)
     assert args.history in (8192,16384,32768) and args.history//args.segment<=128 and args.history%args.segment==0
     assert 10<=args.hash_bits<=13 and ((1<<args.hash_bits)*(6 if args.long_hash else 4)+(args.history if args.local else 0)<=65536)
-    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes,args.repeat_offsets,args.open_hash,args.adaptive_huffman,args.long_hash,args.recent_match,args.position_banks,args.hash_probes)
+    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout,args.huffman,args.reuse_huf,args.two_hashes,args.repeat_offsets,args.open_hash,args.adaptive_huffman,args.long_hash,args.recent_match,args.position_banks,args.hash_probes,args.adaptive_fse,ordered_buckets=args.ordered_buckets)
     try:
         frames=list(cases())
         for i in range(0,len(frames),args.capacity):
@@ -171,7 +191,7 @@ def main():
             return out
         def gpu():
             return [f for batch in batches for f in encoder.encode(batch)]
-        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
+        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,huffman,reuse_huf,two_hashes,repeat_offsets,open_hash,adaptive_huffman,long_hash,recent_match,position_banks,hash_probes,adaptive_fse,ordered_buckets,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
         for rnd in range(-1,args.rounds):
             for mode,fn in ([("cpu",cpu),("gpu",gpu)] if rnd%2==0 else [("gpu",gpu),("cpu",cpu)]):
                 t=time.perf_counter();c=time.process_time()
@@ -179,7 +199,7 @@ def main():
                 wall=(time.perf_counter()-t)*1000;cpu_ms=(time.process_time()-c)*1000
                 verify(frames,result)
                 stored=sum(min(len(v),len(f))+8 for v,f in zip(frames,result))+32*len(paths)
-                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{int(args.repeat_offsets)},{int(args.open_hash)},{int(args.adaptive_huffman)},{int(args.long_hash)},{int(args.recent_match)},{args.position_banks},{args.hash_probes},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
+                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{int(args.huffman)},{int(args.reuse_huf)},{int(args.two_hashes)},{int(args.repeat_offsets)},{int(args.open_hash)},{int(args.adaptive_huffman)},{int(args.long_hash)},{int(args.recent_match)},{args.position_banks},{args.hash_probes},{int(args.adaptive_fse)},{args.ordered_buckets},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
     finally:
         encoder.close()
 if __name__=="__main__":main()

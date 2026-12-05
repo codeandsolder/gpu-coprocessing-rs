@@ -24,20 +24,32 @@ def main():
     p.add_argument('corpus',type=Path)
     p.add_argument('--repeat',type=int,default=8)
     p.add_argument('--rounds',type=int,default=3)
+    p.add_argument('--profile',choices=('old','split4','ordered2','split512'),default='old')
+    p.add_argument('--workers',type=int)
+    p.add_argument('--share',type=int)
     args=p.parse_args()
+    assert (args.workers is None)==(args.share is None)
+    if args.workers is not None:assert args.workers>0 and 0<args.share<100
     base=[d[i:i+CHUNK] for path in sorted(args.corpus.glob('*.bin'))
           for d in [path.read_bytes()] for i in range(0,len(d),CHUNK)]
     frames=base*args.repeat
     indexed=list(enumerate(frames))
     raw=sum(map(len,frames))
-    enc=Encoder(64,1,256,16384,12,True,False,True,True,True)
+    options=dict(capacity=64,stride=1,segment=256,history=16384,hash_bits=12,
+                 local=True,parallel_layout=True,huffman=True,reuse_huf=True)
+    if args.profile!='old':
+        options.update(hash_bits=13,split=True,open_hash=True,repeat_offsets=True,
+                       adaptive_huffman=True,adaptive_fse=True,hash_probes=4)
+        if args.profile=='ordered2':options['ordered_buckets']=2
+        if args.profile=='split512':options['segment']=512
+    enc=Encoder(**options)
     def gpu_batch(batch):
         return [(i,b) for k in range(0,len(batch),64)
                 for (i,_),b in zip(batch[k:k+64],
                     enc.encode([v for _,v in batch[k:k+64]]))]
-    print('workers,gpu_percent,round,raw_bytes,gpu_bytes,stored_bytes,wall_ms,cpu_ms',flush=True)
+    print('profile,workers,gpu_percent,round,raw_bytes,gpu_bytes,stored_bytes,wall_ms,cpu_ms',flush=True)
     try:
-        for workers,share in [(1,20),(2,10),(4,5)]:
+        for workers,share in ([(args.workers,args.share)] if args.workers is not None else [(1,20),(2,10),(4,5)]):
             with ThreadPoolExecutor(max_workers=workers+1) as pool:
                 for rnd in range(-1,args.rounds):
                     for gpu_percent in ([0,share] if rnd%2==0 else [share,0]):
@@ -54,6 +66,6 @@ def main():
                         wall=(time.perf_counter()-t)*1000;cpu_ms=(time.process_time()-c)*1000
                         out=[v for _,v in result];verify(frames,out)
                         stored=sum(min(len(v),len(b))+8 for v,b in zip(frames,out))
-                        if rnd>=0:print(f'{workers},{gpu_percent},{rnd},{raw},{sum(len(v) for _,v in gpu)},{stored},{wall:.6f},{cpu_ms:.6f}',flush=True)
+                        if rnd>=0:print(f'{args.profile},{workers},{gpu_percent},{rnd},{raw},{sum(len(v) for _,v in gpu)},{stored},{wall:.6f},{cpu_ms:.6f}',flush=True)
     finally:enc.close()
 if __name__=='__main__':main()

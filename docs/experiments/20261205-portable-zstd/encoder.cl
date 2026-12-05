@@ -53,6 +53,31 @@ inline uint hash_word(uint v){
 #else
 #define HASH_INDEX(h,p,probe) (((h)+(probe))&(HASH_SIZE-1u))
 #endif
+#ifdef ORDERED_BUCKETS
+// Bounded sorting network of atomic minima. Every slot monotonically
+// improves; displace the larger distinct tagged entry to the next way.
+// Exact equality is always checked before emitting a match.
+#define BUCKET_BASE(h) (((h)&(HASH_SIZE/ORDERED_BUCKETS-1u))*ORDERED_BUCKETS)
+#define HASH_INSERT(v,p) do { \
+    uint h=hash_word(v),entry=(h&0xffff0000u)|(p),base=BUCKET_BASE(h); \
+    for(uint way=0;way<ORDERED_BUCKETS;way++){ \
+        uint old=atomic_min((volatile __local uint*)&heads[base+way],entry); \
+        if(old==0xffffffffu)break; \
+        if((old&0xffff0000u)==(entry&0xffff0000u)&&MATCH_LOAD(old&65535u)==MATCH_LOAD(entry&65535u))break; \
+        entry=max(old,entry); \
+    } \
+}while(0)
+#define HASH_FIND(v,at,prev) do { \
+    uint h=hash_word(v),tag=h&0xffff0000u,base=BUCKET_BASE(h); \
+    for(uint way=0;way<ORDERED_BUCKETS;way++){ \
+        uint entry=heads[base+way],candidate=entry&65535u; \
+        if((entry&0xffff0000u)>tag)break; \
+        if((entry&0xffff0000u)==tag&&candidate<(at)&&MATCH_LOAD(candidate)==(v)){ \
+            (prev)=candidate;break; \
+        } \
+    } \
+}while(0)
+#else
 #define HASH_INSERT(v,p) do { \
     uint h=hash_word(v),tag=h&0xffff0000u,entry=tag|(p); \
     for(uint probe=0;probe<HASH_PROBES;probe++){ \
@@ -93,6 +118,7 @@ inline uint hash_word(uint v){
 }while(0)
 #endif
 #endif
+#endif // ORDERED_BUCKETS
 #ifdef LONG_HASH
 #define LONG_SIZE (HASH_SIZE/2u)
 #define HEAD_SIZE (HASH_SIZE+LONG_SIZE)
@@ -332,12 +358,17 @@ inline uint code_for(uint value,__constant uint *base,uint count,uint direct){
     while(lo+1<hi){uint mid=(lo+hi)/2;if(base[mid]<=value)lo=mid;else hi=mid;}
     return lo;
 }
-inline uint fse_init(uint symbol,__constant int2 *tt,__constant uint *table){
+#ifdef ADAPT_FSE
+#define FSE_ADDR __global
+#else
+#define FSE_ADDR __constant
+#endif
+inline uint fse_init(uint symbol,FSE_ADDR const int2 *tt,FSE_ADDR const uint *table){
     int2 t=tt[symbol];uint nb=(uint)(t.x+32768)>>16;
     uint v=(nb<<16)-(uint)t.x;
     return table[(int)(v>>nb)+t.y];
 }
-inline uint fse_step(uint symbol,uint state,__constant int2 *tt,__constant uint *table,
+inline uint fse_step(uint symbol,uint state,FSE_ADDR const int2 *tt,FSE_ADDR const uint *table,
                      __global uchar *p,uint *pos,uint *acc,uint *used){
     int2 t=tt[symbol];uint nb=(state+(uint)t.x)>>16;
     putbits(p,pos,acc,used,state,nb);
@@ -372,6 +403,14 @@ inline uint offset_value(uint distance,uint literals,uint *r1,uint *r2,uint *r3)
     *r1=distance;*r2=a;*r3=b;
     return distance+3;
 }
+#endif
+
+#ifdef ADAPT_FSE
+#include "adaptive_fse.cl"
+#define FSE_ARGS ,__global const uint *states,__global const int2 *transforms, \
+    __global const uint *header_sizes,__global uint *mode_offsets
+#else
+#define FSE_ARGS
 #endif
 
 #ifdef ADAPT_HUF
@@ -436,12 +475,25 @@ __kernel void choose_huffman(__global const uchar *input,__global const uint *si
 __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes,
                           __global uint2 *seqs,__global const uint *counts,
                           __global uchar *encoded,__global uint *block_sizes,
-                          uint total_blocks HUF_ARGS){
+                          uint total_blocks HUF_ARGS FSE_ARGS){
     uint b=get_global_id(0);
     if(b>=total_blocks)return;
     uint f=b/OUT_BLOCKS, begin=(b%OUT_BLOCKS)*SEG;
     uint n=min(SEG,sizes[f]>begin?sizes[f]-begin:0u);
     uint matches=counts[b];
+#ifdef ADAPT_FSE
+    mode_offsets[b]=0;
+    uint fi=f*3u;
+    __global const uint *ll_state=states+fi*FSE_STATES;
+    __global const uint *of_state=states+(fi+1u)*FSE_STATES;
+    __global const uint *ml_state=states+(fi+2u)*FSE_STATES;
+    __global const int2 *ll_tt=transforms+fi*FSE_SYMBOLS;
+    __global const int2 *of_tt=transforms+(fi+1u)*FSE_SYMBOLS;
+    __global const int2 *ml_tt=transforms+(fi+2u)*FSE_SYMBOLS;
+#else
+    __constant uint *ll_state=LL_STATE,*of_state=OF_STATE,*ml_state=ML_STATE;
+    __constant int2 *ll_tt=LL_TT,*of_tt=OF_TT,*ml_tt=ML_TT;
+#endif
     if(n==0){block_sizes[b]=0;return;}
 #ifndef STATIC_HUF
     if(matches==0){block_sizes[b]=0;return;}
@@ -511,8 +563,13 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
         if(flag&&op+tree_size>min(sizes[f],131072u))block_sizes[b]=0;
 #endif
         return;}
+#ifdef ADAPT_FSE
+    mode_offsets[b]=op;
+    dst[op++]=0xfc; // Repeat_Mode, first table installed after emission
+#else
     dst[op++]=0;
-#ifdef REPEAT_OFFSETS
+#endif
+#if defined(REPEAT_OFFSETS) && !defined(ADAPT_FSE)
     uint r1=0,r2=0,r3=0,previous=first;
     for(uint i=0;i<matches;i++){
         uint2 v=q[i*PARTS];
@@ -534,23 +591,33 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
         uint ll=at-before;
         uint lc=code_for(ll,LL_BASE,36,16),mc=code_for(ml,ML_BASE,53,32),oc=31u-clz(of);
         if((uint)i==matches-1){
-            stll=fse_init(lc,LL_TT,LL_STATE);stof=fse_init(oc,OF_TT,OF_STATE);stml=fse_init(mc,ML_TT,ML_STATE);
+            stll=fse_init(lc,ll_tt,ll_state);stof=fse_init(oc,of_tt,of_state);stml=fse_init(mc,ml_tt,ml_state);
         }else{
-            stof=fse_step(oc,stof,OF_TT,OF_STATE,dst,&op,&acc,&used);
-            stml=fse_step(mc,stml,ML_TT,ML_STATE,dst,&op,&acc,&used);
-            stll=fse_step(lc,stll,LL_TT,LL_STATE,dst,&op,&acc,&used);
+            stof=fse_step(oc,stof,of_tt,of_state,dst,&op,&acc,&used);
+            stml=fse_step(mc,stml,ml_tt,ml_state,dst,&op,&acc,&used);
+            stll=fse_step(lc,stll,ll_tt,ll_state,dst,&op,&acc,&used);
         }
         putbits(dst,&op,&acc,&used,ll,LL_BITS[lc]);
         putbits(dst,&op,&acc,&used,ml,ML_BITS[mc]);
         putbits(dst,&op,&acc,&used,of,oc);
     }
-    putbits(dst,&op,&acc,&used,stml,6);putbits(dst,&op,&acc,&used,stof,5);
+    putbits(dst,&op,&acc,&used,stml,6);
+#ifdef ADAPT_FSE
+    putbits(dst,&op,&acc,&used,stof,6);
+#else
+    putbits(dst,&op,&acc,&used,stof,5);
+#endif
     putbits(dst,&op,&acc,&used,stll,6);putbits(dst,&op,&acc,&used,1,1);
     if(used)dst[op++]=(uchar)acc;
     block_sizes[b]=op<n?(op|flag):0;
-#ifdef REUSE_HUF
-        if(flag&&op+tree_size>min(sizes[f],131072u))block_sizes[b]=0;
+    uint reserve=0;
+#ifdef ADAPT_FSE
+    reserve=header_sizes[fi]+header_sizes[fi+1u]+header_sizes[fi+2u];
 #endif
+#ifdef REUSE_HUF
+    if(flag)reserve+=tree_size;
+#endif
+    if(op+reserve>min(min(sizes[f],131072u),SLOT))block_sizes[b]=0;
 }
 
 #ifdef REUSE_HUF

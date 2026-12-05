@@ -84,3 +84,87 @@ The driver reports an unpatched Mesa libclc warning. The aligned-load
 workaround is retained. The managed Rust intermediate daemon refused
 connections during the session; no cache bypass or production service
 changes. These standalone OpenCL experiments require no Rust rebuild.
+
+## 2026-12-05 — adaptive sequence and literal entropy, ratio-focused follow-up
+
+Baseline: same SHA-256 verified 33 toolchain prefixes, 25,165,824 bytes,
+113 independent 256 KiB frames; CPU Zstd1 stores 9,450,810 bytes including
+the modeled 32-byte object and eight-byte frame overheads. This is a
+toolchain sample, not the live CAS workload. The old 256-byte local-history
+encoder stores 14,372,563 bytes.
+
+New experimental options:
+- Repeat offsets: reconstruct a known three-entry history within each
+  entropy block, starting with unknown values, so no dependency on
+  previously emitted blocks or raw bypass; 14,231,946 B.
+- Fingerprinted bounded open-address hash: exact word check before
+  emitting a match, retains an earlier position for each admitted key.
+  13,450,918 B median with eight probes. Admission into saturated buckets
+  is scheduling-dependent: compressed representations may differ by
+  small amounts, although decoded content is identical.
+- Six static full-byte Huffman priors, chosen per frame on the GPU using
+  the literal histogram (no test-corpus training). 13,380,821 B.
+- Frame-adaptive LL/OF/ML FSE tables constructed on GPU from sequence
+  histograms. Actual repeat offsets are chosen before histogramming.
+  Normalized counts use 64 states, all observed symbols represented;
+  single-symbol distributions receive a dummy symbol. The first
+  surviving compressed sequence block installs the table, subsequent
+  blocks use Repeat_Mode. The emitter reserves room for FSE and Huffman
+  headers before choosing compressed or raw blocks. 12,583,9xx B.
+- Split candidate generation and parsing; bounded two/four/eight-probe
+  sweep. Ordered fixed-width buckets use atomic minima and displace
+  distinct entries, allowing a cheaper bounded search. Long-key matching,
+  recent-distance search and position banks also tested; their additional
+  cost generally outweighed the ratio improvement.
+
+The profiling harness uses OpenCL native event timestamps without an
+extra fence per kernel, completes the normal blocking output read,
+then collects and releases events. Warmup and JIT/allocation are not
+included. Each profile is independently verified on the 212 boundary
+cases and every timed real frame. Rotate execution order by round.
+
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite final --rounds 5
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite matching --rounds 3
+
+Final matched five-round sweep (loaded fleet; native stage times also
+retained in CSV):
+
+| Profile | Stored bytes (median) | MB/s | Process CPU ms |
+|---|---:|---:|---:|
+| Previous encoder | 14372563 | 77.2 | 17.57 |
+| Four-probe split, 256 B | 12624520 | 50.0 | 19.81 |
+| Ordered two-way, 256 B | 12833766 | 58.4 | 18.75 |
+| Four-probe split, 512 B | 12180528 | 48.6 | 19.95 |
+| Ordered two-way, 512 B | 12384320 | 55.2 | 20.31 |
+| Four-probe split, 1024 B | 11955171 | 44.9 | 20.24 |
+
+The 1024-byte profile reduces previous stored bytes 16.8%, remains
+26.5% larger than CPU Zstd1, and is slower. In the separate three-round
+matching sweep, the four-probe split 256 B profile achieved 166.2 MB/s
+vs 263.3 MB/s old; 12.62 MB vs 14.37 MB, 15.66 vs 16.05 ms process CPU.
+Matching accounted for ~96 ms native time vs 3.32 ms FSE preparation
+and 18.85 ms entropy emission. During the heavily loaded final sweep
+the corresponding stage times were ~384, 5.83 and 37.42 ms. Thus
+adaptive entropy is inexpensive relative to candidate search; native
+times vary with fleet load/clock/contention. No general throughput win
+over the old encoder. All options remain research only.
+
+Final mixed test, one CPU compression worker, nominal GPU share 10%
+(19,918,104 out of 201,326,592 bytes), five alternating rounds per
+profile, independently verified. Separate CPU-only measurements are
+paired with each GPU profile. Host load average reached 33 on eight
+logical CPUs, so cross-profile wall-time comparisons are not reliable.
+
+| GPU profile | CPU only MB/s | Mixed MB/s | CPU ms only/mixed | Stored MB only/mixed |
+|---|---:|---:|---:|---:|
+| Previous | 157.6 | 205.9 | 662.4 / 638.0 | 75.598 / 79.327 |
+| Four-probe split 256 B | 189.9 | 218.7 | 657.2 / 617.1 | 75.598 / 78.012 |
+| Ordered two-way 256 B | 231.3 | 148.4 | 650.8 / 637.1 | 75.598 / 78.169 |
+| Four-probe split 512 B | 271.4 | 241.3 | 638.8 / 636.5 | 75.598 / 77.670 |
+
+The four-probe 256 B profile shows +15.2% paired throughput, -6.1% CPU
+time and +3.2% stored bytes; no claim that it is faster than the prior GPU
+profile. The 512 B profile improves ratio further but regresses paired
+throughput. Preserve research configurations; do not enable by default.
+Next optimization should target parallel exact-predecessor search and
+local-memory occupancy, not further entropy overhead reduction alone.

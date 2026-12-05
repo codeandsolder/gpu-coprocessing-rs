@@ -1,9 +1,4 @@
-"""OpenCL runtime and hybrid Zstd benchmark; Linux, trusted local CAS samples.
-
-OpenCL 1.2 bindings via ctypes, no Python-side GPU compiler or third-party
-runtime. Hybrid kernels are read from the pinned MIT AMDcompressor checkout.
-The host passes validated exact-length standard Zstd sequences to libzstd.
-"""
+"""OpenCL 1.2 benchmark runtime and independent libzstd reference."""
 import ctypes as C
 import mmap
 import sys
@@ -44,6 +39,8 @@ read = bind(cl, "clEnqueueReadBuffer", I, P, P, U, N, N, P, U, P, P)
 mapping = bind(cl, "clEnqueueMapBuffer", P, P, P, U, L, N, N, U, P, P, P)
 unmap = bind(cl, "clEnqueueUnmapMemObject", I, P, P, P, U, P, P)
 finish = bind(cl, "clFinish", I, P)
+event_info = bind(cl, "clGetEventProfilingInfo", I, P, U, N, P, P)
+release_event = bind(cl, "clReleaseEvent", I, P)
 release_mem = bind(cl, "clReleaseMemObject", I, P)
 release_kernel = bind(cl, "clReleaseKernel", I, P)
 release_program = bind(cl, "clReleaseProgram", I, P)
@@ -75,7 +72,11 @@ def ptr(buf):
     return C.cast(buf, P)
 
 class Runtime:
-    def __init__(self):
+    def __init__(self,profile=False):
+        self.profile=profile
+        self.events=[]
+        self.kernel_names={}
+        self.timings={}
         count = U()
         check(platforms(0, None, C.byref(count)))
         ps = (P * count.value)()
@@ -94,7 +95,7 @@ class Runtime:
         err = I()
         self.ctx = create_context(None, 1, C.byref(self.device), None, None, C.byref(err))
         check(err.value)
-        self.q = create_queue(self.ctx, self.device, 0, C.byref(err))
+        self.q = create_queue(self.ctx, self.device, 2 if profile else 0, C.byref(err))
         check(err.value)
         self.allocations = []
         self.kernels = []
@@ -122,6 +123,7 @@ class Runtime:
         k = create_kernel(program, name.encode(), C.byref(err))
         check(err.value)
         self.kernels.append(k)
+        self.kernel_names[k]=name
         return k
 
     def buffer(self, size, flags=1, host=None):
@@ -136,7 +138,21 @@ class Runtime:
             check(set_arg(kernel, i, C.sizeof(arg), C.byref(arg)))
         glob = N(groups * local)
         loc = N(local)
-        check(ndrange(self.q, kernel, 1, None, C.byref(glob), C.byref(loc), 0, None, None))
+        event=P()
+        check(ndrange(self.q, kernel, 1, None, C.byref(glob), C.byref(loc), 0, None, C.byref(event) if self.profile else None))
+        if self.profile:self.events.append((self.kernel_names[kernel],event))
+
+    def collect_profile(self):
+        # Caller has completed a blocking read on the in-order queue.
+        events,self.events=self.events,[]
+        try:
+            for name,event in events:
+                start=L();end=L()
+                check(event_info(event,0x1282,C.sizeof(start),C.byref(start),None))
+                check(event_info(event,0x1283,C.sizeof(end),C.byref(end),None))
+                self.timings[name]=self.timings.get(name,0)+(end.value-start.value)/1e6
+        finally:
+            for _,event in events:check(release_event(event))
 
     def put(self, b, data, size=None):
         check(write(self.q, b, 1, 0, len(data) if size is None else size,
@@ -157,6 +173,7 @@ class Runtime:
 
     def close(self):
         check(finish(self.q))
+        self.collect_profile()
         for k in self.kernels:
             check(release_kernel(k))
         for b in self.allocations:
