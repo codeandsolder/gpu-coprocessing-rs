@@ -15,7 +15,7 @@ PARTS=8
 SLOT=2*BLOCK+32
 
 class Encoder:
-    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False):
+    def __init__(self,capacity,stride,segment=512,history=32768,hash_bits=13,local=False,split=False,parallel_layout=False):
         self.capacity=capacity
         self.stride=stride
         self.segment=segment
@@ -25,6 +25,7 @@ class Encoder:
         self.blocks_per_frame=CHUNK//segment
         self.slot=2*segment+32
         self.split=split
+        self.parallel_layout=parallel_layout
         self.r=Runtime()
         r=self.r
         source=f"#define SEG {segment}u\n#define BLOCK {history}u\n#define HASH_BITS {hash_bits}u\n"+("#define LOCAL_INPUT\n" if local else "")+generate()+Path(__file__).with_name("encoder.cl").read_text()
@@ -36,6 +37,8 @@ class Encoder:
             self.parse=r.kernel(p,"parse_candidates")
             self.candidates=r.buffer(capacity*CHUNK*2)
         self.layout=r.kernel(p,"layout_frames")
+        self.measure=r.kernel(p,"measure_frames")
+        self.prefix=r.kernel(p,"prefix_frames")
         self.pack=r.kernel(p,"pack_frames")
         self.input=r.buffer(capacity*CHUNK)
         self.sizes=r.buffer(capacity*4)
@@ -60,7 +63,11 @@ class Encoder:
         else:
             r.run(self.match,count*self.history_blocks,max(128,self.parts),P(self.input),P(self.sizes),P(self.seq),P(self.counts),U(self.stride))
         r.run(self.emit,(count*self.blocks_per_frame+63)//64,64,P(self.input),P(self.sizes),P(self.seq),P(self.counts),P(self.encoded),P(self.blocks),U(count*self.blocks_per_frame))
-        r.run(self.layout,1,1,P(self.sizes),P(self.blocks),P(self.meta),U(count))
+        if self.parallel_layout:
+            r.run(self.measure,count,128,P(self.sizes),P(self.blocks),P(self.meta))
+            r.run(self.prefix,1,1,P(self.meta),U(count))
+        else:
+            r.run(self.layout,1,1,P(self.sizes),P(self.blocks),P(self.meta),U(count))
         r.run(self.pack,count,128,P(self.input),P(self.sizes),P(self.encoded),P(self.blocks),P(self.output),P(self.meta))
         r.get(self.meta,self.hmeta,count*8)
         total=max(self.hmeta[2*i]+self.hmeta[2*i+1] for i in range(count))
@@ -111,13 +118,14 @@ def main():
     p.add_argument("--hash-bits",type=int,default=13)
     p.add_argument("--local",action="store_true")
     p.add_argument("--split",action="store_true")
+    p.add_argument("--parallel-layout",action="store_true")
     p.add_argument("--rounds",type=int,default=5)
     p.add_argument("--verify-only",action="store_true")
     args=p.parse_args()
     assert 0<args.capacity<=512 and args.stride in (1,2,4,8) and args.segment in (256,512,1024,2048,4096)
     assert args.history in (8192,16384,32768) and args.history//args.segment<=128 and args.history%args.segment==0
     assert 10<=args.hash_bits<=13 and ((1<<args.hash_bits)*4+(args.history if args.local else 0)<=65536)
-    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split)
+    encoder=Encoder(args.capacity,args.stride,args.segment,args.history,args.hash_bits,args.local,args.split,args.parallel_layout)
     try:
         frames=list(cases())
         for i in range(0,len(frames),args.capacity):
@@ -138,7 +146,7 @@ def main():
             return out
         def gpu():
             return [f for batch in batches for f in encoder.encode(batch)]
-        print("mode,capacity,stride,segment,history,hash_bits,local,split,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
+        print("mode,capacity,stride,segment,history,hash_bits,local,split,parallel_layout,round,raw_bytes,frames,stored_bytes,wall_ms,cpu_ms",flush=True)
         for rnd in range(-1,args.rounds):
             for mode,fn in ([("cpu",cpu),("gpu",gpu)] if rnd%2==0 else [("gpu",gpu),("cpu",cpu)]):
                 t=time.perf_counter();c=time.process_time()
@@ -146,7 +154,7 @@ def main():
                 wall=(time.perf_counter()-t)*1000;cpu_ms=(time.process_time()-c)*1000
                 verify(frames,result)
                 stored=sum(min(len(v),len(f))+8 for v,f in zip(frames,result))+32*len(paths)
-                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
+                if rnd>=0:print(f"{mode},{args.capacity},{args.stride},{args.segment},{args.history},{args.hash_bits},{int(args.local)},{int(args.split)},{int(args.parallel_layout)},{rnd},{raw},{len(frames)},{stored},{wall:.6f},{cpu_ms:.6f}",flush=True)
     finally:
         encoder.close()
 if __name__=="__main__":main()

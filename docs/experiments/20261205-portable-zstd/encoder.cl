@@ -242,6 +242,36 @@ __kernel void emit_blocks(__global const uchar *input,__global const uint *sizes
     block_sizes[b]=op<n?op:0;
 }
 
+// Independent frame sizes in parallel; the serial prefix now walks only
+// frame metadata, rather than every compressed block in the batch.
+__kernel void measure_frames(__global const uint *sizes,
+                             __global const uint *block_sizes,
+                             __global uint2 *meta){
+    uint f=get_group_id(0),lane=get_local_id(0),width=get_local_size(0);
+    uint n=sizes[f],blocks=(n+SEG-1)/SEG,total=0;
+    __local uint partial[128];
+    for(uint i=lane;i<blocks;i+=width){
+        uint c=block_sizes[f*OUT_BLOCKS+i];
+        total+=3+(c?c:min(SEG,n-i*SEG));
+    }
+    partial[lane]=total;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(uint step=width/2;step;step/=2){
+        if(lane<step)partial[lane]+=partial[lane+step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(lane==0)meta[f]=(uint2)(0,partial[0]+(n<256?6u:n<65792?7u:9u));
+}
+__kernel void prefix_frames(__global uint2 *meta,uint count){
+    if(get_global_id(0)!=0)return;
+    uint offset=0;
+    for(uint f=0;f<count;f++){
+        uint total=meta[f].y;
+        meta[f].x=offset;
+        offset+=(total+3u)&~3u;
+    }
+}
+
 // Reserve disjoint word-aligned output frames in deterministic input order.
 // A tiny prefix pass avoids atomics and cross-workgroup byte-store sharing.
 __kernel void layout_frames(__global const uint *sizes,
