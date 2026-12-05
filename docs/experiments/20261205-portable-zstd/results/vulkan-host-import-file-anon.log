@@ -1,0 +1,5 @@
+input-before smaps_kib rss=2048 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f801682f000 req=2097152 align=16 host_mask=20 buffer_mask=2d type=5 flags=e
+vkAllocateMemory(dev,&ai,NULL,&b.memory): -1000072003

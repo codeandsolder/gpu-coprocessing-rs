@@ -1,0 +1,1 @@
+2697218 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7fffff59a190) = -1 EPERM (Operation not permitted)

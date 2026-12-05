@@ -492,3 +492,128 @@ native Vulkan external-host-memory import with explicit memory type and
 page-pinning evidence, compare persistent import/registration overhead,
 and add mixed CPU/iGPU admission measurements. Do not activate SVM or
 assume file import avoids all memory traffic in production.
+
+### Physical host registration, DMA-BUF, and socket ownership
+
+The preceding file-backed OpenCL results were API-level copy avoidance,
+not physical zero-copy. Kernel ioctl tracing now establishes why.
+Python's default anonymous mmap uses MAP_SHARED (Linux shmem), not
+private anonymous pages. Both USE_HOST_PTR imports failed
+DRM_IOCTL_AMDGPU_GEM_USERPTR with EPERM in the default "use" mode;
+the mapped-file + memfd mode likewise failed all three userptr attempts
+(output plus warmup/measured input imports). Rusticl still computed
+correct outputs through driver-managed backing. New "private" and
+"private-full" explicitly use MAP_PRIVATE | MAP_ANONYMOUS; both input
+and output GEM_USERPTR registrations succeed. The mapped pointer is
+required to match the original imported address. This is the preferred
+OpenCL real shared allocation path, with ordinary file readinto ingress.
+
+Native Vulkan diagnostic (host_import.c, host_import.comp, compiled
+through Acer's managed cc wrapper, not a production codec backend):
+RADV Renoir reports 4096-byte host import alignment; selected type 5
+is HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (0xe).
+Anonymous→anonymous compute verified. Direct regular-file pointer
+and shared memfd pointer imports both fail vkAllocateMemory with
+VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003); kernel
+DRM_IOCTL_AMDGPU_GEM_USERPTR returns EPERM. The Vulkan specification
+allows platform-specific host pointer restrictions. libdrm's
+amdgpu_create_bo_from_user_mem sets AMDGPU_GEM_USERPTR_ANONONLY.
+Do not infer arbitrary file import support from memory type bits.
+
+On Asus, /dev/udmabuf is available to jan (kvm group); on Acer it
+returns EACCES, device owned root:kvm mode 0660. No permission change
+made. Asus RADV 26.2.6 imports sealed (SHRINK/GROW only) memfd backing
+via UDMABUF_CREATE and VK_EXT_external_memory_dma_buf, with explicit
+external queue-family acquire/release and DMA_BUF_IOCTL_SYNC around
+CPU access. FD info reports exp_name=udmabuf and exact size.
+DRM_IOCTL_PRIME_FD_TO_HANDLE and DMA_BUF_IOCTL_SYNC succeed; the GPU
+XOR kernel writes directly into the original memfd pages, independently
+read and verified through pread against original source bytes. No
+Vulkan staging copy or map is issued. Input memfd still requires
+population from the original ordinary file. This is a true
+file-descriptor-backed allocation path, not direct arbitrary source
+file import. Rusticl does not advertise cl_khr_external_memory_dma_buf;
+the native Vulkan compression port is required to use it.
+
+Five rotating repetitions, three timed 24 MiB GPU transforms each
+(15 per mode, 60 total; all byte-exact, original source also checked).
+Median execution is fence-inclusive but excludes input population,
+output reset and independent read/decode. Acquire/release columns
+measure DMA_BUF_IOCTL_SYNC host read epochs, excluding verification:
+
+| Input → output | GPU wall ms | Process CPU ms | Acquire ms | Release ms |
+|---|---:|---:|---:|---:|
+| anon → anon | 4.4750 | 0.2961 | 0.0009 | 0.0094 |
+| anon → DMA-BUF | 4.0837 | 0.1733 | 0.0062 | 0.0092 |
+| DMA-BUF → anon | 4.2748 | 0.1676 | 0.0065 | 0.0136 |
+| DMA-BUF → DMA-BUF | 4.4566 | 0.1410 | 0.0103 | 0.0163 |
+
+This is a simple bandwidth/ownership diagnostic, not measured Zstd
+throughput. Import setup varies with host load and must be amortized
+over persistent arenas; DMA-BUF creation itself precedes the Vulkan
+import timer. smaps unavailable when anonymous VMAs merge; do not
+interpret the earlier zero RSS rows as evidence of absent pages.
+
+#### Full CAS over TCP loopback
+
+socket_transport.py sends individual exact physical CAS extents, skipping
+up to three alignment bytes between objects, and receives into a
+preallocated buffer. Output remains mapped until the receiver consumes
+the payload and acknowledges. Every transferred object and GPU digest
+is independently verified against original input. The transport is
+benchmark-only, not a production protocol. sender CPU is thread CPU;
+process CPU includes receiver and driver threads. File-backed output
+sendfile uses Rusticl's verified API-level mapping but is subject to
+the staging finding above. vmsplice uses a bounded 1 MiB pipe, no GIFT,
+and copies no payload in userspace. Kernel/NIC copies are not inferred.
+MSG_ZEROCOPY waits for completion notifications, counts copied
+fallbacks, and bounds outstanding bytes to 4 MiB (8 MiB memlock limit).
+
+Initial 7 rotating rounds, same 25.17 MB corpus, ~11.87 MB transmitted:
+
+| Mode | Wall ms | CPU ms | Transport wall ms | Transport sender CPU ms |
+|---|---:|---:|---:|---:|
+| copy:send | 219.412 | 21.550 | 5.019 | 4.384 |
+| private:send | 181.055 | 18.976 | 5.499 | 4.782 |
+| private-full:send | 177.066 | 17.103 | 4.541 | 4.024 |
+| private-full:vmsplice | 242.190 | 15.105 | 3.752 | 1.398 |
+| file-full:sendfile | 237.967 | 19.122 | 3.334 | 1.188 |
+| mmap-full:sendfile | 244.078 | 16.243 | 4.085 | 1.484 |
+
+Final 7 rotating rounds on identical private-full GPU allocation,
+including vectored and batched pipe handoff:
+
+| Transport | Whole wall ms | Process CPU ms | Transport wall ms | Transport sender CPU ms |
+|---|---:|---:|---:|---:|
+| send | 143.070 | 17.144 | 4.958 | 4.256 |
+| sendmsg | 135.124 | 16.929 | 4.986 | 4.187 |
+| vmsplice | 155.836 | 13.818 | 4.005 | 1.397 |
+| MSG_ZEROCOPY | 185.859 | 14.658 | 50.103 | 2.236 |
+
+All 84 MSG_ZEROCOPY sends reported COPIED on TCP loopback. An
+unbounded 11.87 MB send failed ENOBUFS; bounded batches succeeded.
+Loopback does not establish physical-NIC zerocopy behavior. vmsplice
+reduces transport sender CPU by 67.2% and process CPU by 19.4% versus
+plain send in final sweep, but GPU service varied; no general wall
+speedup claimed. 42 + 28 timed full-corpus executions and final
+boundary modes verified. Physical NIC measurement, kernel completion
+or acknowledgement semantics for real network leases, and persistent
+DMA-BUF GPU codec execution are the next tasks.
+
+Reproduce:
+
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 zero_copy_cas.py CORPUS --rounds 7 --cases private-full:send private-full:sendv private-full:vmsplice private-full:zerocopy
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 zero_copy_cas.py BOUNDARY --boundary --rounds 1 --cases copy:send private-full:sendv private-full:vmsplice private-full:zerocopy mmap-full:sendfile file-full:sendfile
+    glslangValidator -V host_import.comp -o BUILD/host_import.spv
+    cc -O2 -Wall -Wextra host_import.c -lvulkan -o BUILD/host_import
+    cat CORPUS/*.bin > BUILD/corpus24.bin
+    BUILD/host_import BUILD/host_import.spv BUILD/corpus24.bin 7 dma-dma
+
+Use the configured managed compiler wrapper. Native DMA modes require
+access to /dev/udmabuf; on Acer a narrowly scoped temporary ACL would be
+`sudo setfacl -m u:jan:rw /dev/udmabuf` if desired. Asus already has
+access, so no change needed for further native testing.
+
+References:
+- https://docs.vulkan.org/spec/latest/chapters/memory.html
+- https://android.googlesource.com/platform/external/libdrm/+/870942e56aac024da5e0a621275f6561a4ddab1b/amdgpu/amdgpu_bo.c

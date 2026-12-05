@@ -1,0 +1,35 @@
+dma_fd=7 size:	2097152
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	2097152
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=2048 anonymous=0 private_dirty=2048 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=2097152 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=2097152 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=1.991 import_cpu_ms=0.838
+input-after-import smaps_kib rss=2048 anonymous=0 private_dirty=2048 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=2048 anonymous=0 private_dirty=2048 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=2048 anonymous=0 private_dirty=2048 shared_dirty=0 locked=0
+retire_wall_ms=0.251 retire_cpu_ms=0.080
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(34, DRM_IOCTL_PRIME_FD_TO_HANDLE, 0x7ffee4b4d2ec) = 0
+2702647 ioctl(34, DRM_IOCTL_PRIME_FD_TO_HANDLE, 0x7ffee4b4d0cc) = 0
+2702647 ioctl(34, DRM_IOCTL_PRIME_FD_TO_HANDLE, 0x7ffee4b4d2ec) = 0
+2702647 ioctl(34, DRM_IOCTL_PRIME_FD_TO_HANDLE, 0x7ffee4b4d0cc) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(8, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0
+2702647 ioctl(7, DMA_BUF_IOCTL_SYNC, 0x7ffee4b4d730) = 0

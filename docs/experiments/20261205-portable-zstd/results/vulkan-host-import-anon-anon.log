@@ -1,0 +1,11 @@
+input-before smaps_kib rss=2048 anonymous=2048 private_dirty=2048 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f29f9200000 req=2097152 align=16 host_mask=20 buffer_mask=2d type=5 flags=e
+output ptr=0x7f29f9600000 req=2097152 align=16 host_mask=20 buffer_mask=2d type=5 flags=e
+import_wall_ms=1.294 import_cpu_ms=0.940
+input-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=2048 anonymous=2048 private_dirty=2048 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=2048 anonymous=2048 private_dirty=2048 shared_dirty=0 locked=0
+retire_wall_ms=0.132 retire_cpu_ms=0.107

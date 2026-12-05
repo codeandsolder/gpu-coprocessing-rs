@@ -1,0 +1,300 @@
+
+mode=anon-anon repeat=0
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fde8b000000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output ptr=0x7fde8e000000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=9.644 import_cpu_ms=9.472
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps unavailable: mapping merged or split across boundary
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps unavailable: mapping merged or split across boundary
+retire_wall_ms=0.114 retire_cpu_ms=0.109
+
+mode=anon-dma repeat=0
+dma_fd=6 size:	25165824
+dma_fd=6 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fb721e00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output dma_fd=6 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=2.023 import_cpu_ms=1.373
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.166 retire_cpu_ms=0.146
+
+mode=dma-anon repeat=0
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output ptr=0x7f0f2ec00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=11.927 import_cpu_ms=11.556
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.129 retire_cpu_ms=0.126
+
+mode=dma-dma repeat=0
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	25165824
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=0.765 import_cpu_ms=0.538
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.119 retire_cpu_ms=0.088
+
+mode=dma-dma repeat=1
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	25165824
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=0.634 import_cpu_ms=0.684
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.140 retire_cpu_ms=0.137
+
+mode=dma-anon repeat=1
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output ptr=0x7f9655200000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=14.023 import_cpu_ms=10.121
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.297 retire_cpu_ms=0.246
+
+mode=anon-dma repeat=1
+dma_fd=6 size:	25165824
+dma_fd=6 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fae32800000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output dma_fd=6 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=3.110 import_cpu_ms=1.394
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.090 retire_cpu_ms=0.088
+
+mode=anon-anon repeat=1
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f9b4ea00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output ptr=0x7f9b51a00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=7.378 import_cpu_ms=7.070
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps unavailable: mapping merged or split across boundary
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps unavailable: mapping merged or split across boundary
+retire_wall_ms=0.111 retire_cpu_ms=0.108
+
+mode=anon-anon repeat=2
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f630b400000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output ptr=0x7f630e400000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=9.494 import_cpu_ms=8.635
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps unavailable: mapping merged or split across boundary
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps unavailable: mapping merged or split across boundary
+retire_wall_ms=0.117 retire_cpu_ms=0.115
+
+mode=anon-dma repeat=2
+dma_fd=6 size:	25165824
+dma_fd=6 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f15d9e00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output dma_fd=6 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=1.472 import_cpu_ms=0.930
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.320 retire_cpu_ms=0.177
+
+mode=dma-anon repeat=2
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output ptr=0x7f826ac00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=9.177 import_cpu_ms=7.032
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.078 retire_cpu_ms=0.076
+
+mode=dma-dma repeat=2
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	25165824
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=0.751 import_cpu_ms=0.436
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.196 retire_cpu_ms=0.170
+
+mode=dma-dma repeat=3
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	25165824
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=0.204 import_cpu_ms=0.196
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.101 retire_cpu_ms=0.098
+
+mode=dma-anon repeat=3
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output ptr=0x7f3deec00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=4.411 import_cpu_ms=4.448
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.070 retire_cpu_ms=0.068
+
+mode=anon-dma repeat=3
+dma_fd=6 size:	25165824
+dma_fd=6 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fa276c00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output dma_fd=6 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=1.094 import_cpu_ms=1.136
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.149 retire_cpu_ms=0.117
+
+mode=anon-anon repeat=3
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7f5dec800000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output ptr=0x7f5def800000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=5.807 import_cpu_ms=5.946
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps unavailable: mapping merged or split across boundary
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps unavailable: mapping merged or split across boundary
+retire_wall_ms=0.162 retire_cpu_ms=0.118
+
+mode=anon-anon repeat=4
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fbe6de00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output ptr=0x7fbe70e00000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=15.047 import_cpu_ms=9.808
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps unavailable: mapping merged or split across boundary
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps unavailable: mapping merged or split across boundary
+retire_wall_ms=0.121 retire_cpu_ms=0.090
+
+mode=anon-dma repeat=4
+dma_fd=6 size:	25165824
+dma_fd=6 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input ptr=0x7fc6b3800000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+output dma_fd=6 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=1.406 import_cpu_ms=1.330
+input-after-import smaps unavailable: mapping merged or split across boundary
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps unavailable: mapping merged or split across boundary
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.118 retire_cpu_ms=0.114
+
+mode=dma-anon repeat=4
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output ptr=0x7f5130000000 req=25165824 align=16 host_mask=20 buffer_mask=7ad type=5 flags=e
+import_wall_ms=11.743 import_cpu_ms=11.643
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=24576 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.170 retire_cpu_ms=0.164
+
+mode=dma-dma repeat=4
+dma_fd=7 size:	25165824
+dma_fd=7 exp_name:	udmabuf
+dma_fd=8 size:	25165824
+dma_fd=8 exp_name:	udmabuf
+input-before smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-before smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+device=AMD Radeon Graphics (RADV RENOIR) import_alignment=4096
+input dma_fd=7 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+output dma_fd=8 req=25165824 fd_mask=420 buffer_mask=7ad type=5 flags=e features=6
+import_wall_ms=1.868 import_cpu_ms=0.994
+input-after-import smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-import smaps_kib rss=0 anonymous=0 private_dirty=0 shared_dirty=0 locked=0
+input-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+output-after-gpu smaps_kib rss=24576 anonymous=0 private_dirty=24576 shared_dirty=0 locked=0
+retire_wall_ms=0.106 retire_cpu_ms=0.102

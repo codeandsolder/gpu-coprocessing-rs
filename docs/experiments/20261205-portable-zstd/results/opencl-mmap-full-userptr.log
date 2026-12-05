@@ -1,0 +1,5 @@
+mode=mmap-full
+2699821 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7ffef099e4f0) = -1 EPERM (Operation not permitted)
+2699821 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7ffef099e330) = -1 EPERM (Operation not permitted)
+2699821 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7ffef099e330) = -1 EPERM (Operation not permitted)
+GEM_CREATE count=36

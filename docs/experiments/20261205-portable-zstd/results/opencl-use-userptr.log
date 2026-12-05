@@ -1,0 +1,4 @@
+mode=use
+2699596 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7ffef583ddb0) = -1 EPERM (Operation not permitted)
+2699596 ioctl(6, DRM_IOCTL_AMDGPU_GEM_USERPTR, 0x7ffef583ddb0) = -1 EPERM (Operation not permitted)
+GEM_CREATE count=35
