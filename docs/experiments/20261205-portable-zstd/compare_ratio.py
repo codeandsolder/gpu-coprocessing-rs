@@ -24,7 +24,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('corpus',type=Path)
     p.add_argument('--rounds',type=int,default=5)
-    p.add_argument('--suite',choices=('ratio','matching','final','predecessor','host'),default='matching')
+    p.add_argument('--suite',choices=('ratio','matching','final','predecessor','host','alias','pack'),default='matching')
     p.add_argument('--capacity',type=int,default=64)
     args=p.parse_args()
     paths=sorted(args.corpus.glob('*.bin'))
@@ -86,12 +86,25 @@ def main():
             'pred-64k':longer,
             'pred-64k-1024':longer|dict(segment=1024),
         }
+    if args.suite=='alias':
+        pred=dict(split=True,repeat_offsets=True,adaptive_huffman=True,adaptive_fse=True,predecessor=True,pred_separate=2,pred_bits=11,pred_limit=16)
+        longer=pred|dict(history=65536,local=False,pred_bits=13,pred_limit=64,segment=1024)
+        profiles={
+            'pred16':pred,
+            'pred16-alias':pred|dict(alias_scratch=True),
+            'pred64':longer,
+            'pred64-alias':longer|dict(alias_scratch=True),
+        }
+    if args.suite=='pack':
+        pred=dict(split=True,repeat_offsets=True,adaptive_huffman=True,adaptive_fse=True,predecessor=True,pred_separate=2,pred_bits=11,pred_limit=16,alias_scratch=True)
+        profiles={'pack-old':pred}
+        profiles.update({f'pack-{lanes}':pred|dict(parallel_pack=lanes) for lanes in (4,8,16,32,64)})
     # Keep resident arenas bounded: create one profile at a time per round,
     # warm up, then collect the measured round. JIT/allocation excluded.
     import sys
-    stages=['find_predecessors','build_predecessors','query_predecessors','find_temporal','find_candidates','parse_candidates','match_parse','choose_huffman','prepare_fse','emit_blocks','install_fse','install_tree','measure_frames','prefix_frames','pack_frames']
+    stages=['find_predecessors','build_predecessors','query_predecessors','find_temporal','find_candidates','parse_candidates','match_parse','choose_huffman','prepare_fse','emit_blocks','install_fse','install_tree','measure_frames','prefix_frames','pack_frames','scan_pack_blocks','parallel_pack_blocks']
     writer=csv.writer(sys.stdout,lineterminator="\n")
-    writer.writerow(['profile','round','raw_bytes','frames','stored_bytes','wall_ms','cpu_ms']+stages)
+    writer.writerow(['profile','round','raw_bytes','frames','stored_bytes','wall_ms','cpu_ms','reserved_bytes']+stages)
     for rnd in range(args.rounds):
         names=list(profiles)
         names=names[rnd%len(names):]+names[:rnd%len(names)]
@@ -102,7 +115,7 @@ def main():
                 if rnd==0:run(enc,list(cases()),args.capacity)
                 run(enc,frames,args.capacity)
                 wall,cpu,stored,stages_ms=run(enc,frames,args.capacity)
-                writer.writerow([name,rnd,sum(map(len,frames)),len(frames),stored+32*len(paths),round(wall,4),round(cpu,4)]+[round(stages_ms.get(s,0),4) for s in stages])
+                writer.writerow([name,rnd,sum(map(len,frames)),len(frames),stored+32*len(paths),round(wall,4),round(cpu,4),enc.r.reserved_bytes]+[round(stages_ms.get(s,0),4) for s in stages])
                 sys.stdout.flush()
             finally:enc.close()
 if __name__=='__main__':main()

@@ -32,6 +32,7 @@ build = bind(cl, "clBuildProgram", I, P, U, P, C.c_char_p, P, P)
 build_info = bind(cl, "clGetProgramBuildInfo", I, P, P, U, N, P, P)
 create_kernel = bind(cl, "clCreateKernel", P, P, C.c_char_p, P)
 create_buffer = bind(cl, "clCreateBuffer", P, P, L, N, P, P)
+create_subbuffer = bind(cl, "clCreateSubBuffer", P, P, L, U, P, P)
 set_arg = bind(cl, "clSetKernelArg", I, P, U, N, P)
 ndrange = bind(cl, "clEnqueueNDRangeKernel", I, P, P, U, P, P, P, U, P, P)
 write = bind(cl, "clEnqueueWriteBuffer", I, P, P, U, N, N, P, U, P, P)
@@ -98,6 +99,7 @@ class Runtime:
         self.q = create_queue(self.ctx, self.device, 2 if profile else 0, C.byref(err))
         check(err.value)
         self.allocations = []
+        self.reserved_bytes = 0
         self.kernels = []
         self.programs = []
 
@@ -131,7 +133,21 @@ class Runtime:
         b = create_buffer(self.ctx, flags, size, host, C.byref(err))
         check(err.value)
         self.allocations.append(b)
+        self.reserved_bytes+=size
         return b
+
+    def subbuffer(self, parent, offset, size):
+        region=(N*2)(offset,size)
+        err=I()
+        b=create_subbuffer(parent,1,0x1220,C.byref(region),C.byref(err))
+        check(err.value)
+        self.allocations.append(b)
+        return b
+
+    def alignment(self):
+        bits=U()
+        check(info(self.device,0x1019,C.sizeof(bits),C.byref(bits),None))
+        return max(1,(bits.value+7)//8)
 
     def run(self, kernel, groups, local, *args):
         for i, arg in enumerate(args):
@@ -176,7 +192,7 @@ class Runtime:
         self.collect_profile()
         for k in self.kernels:
             check(release_kernel(k))
-        for b in self.allocations:
+        for b in reversed(self.allocations):
             check(release_mem(b))
         for p in self.programs:
             check(release_program(p))

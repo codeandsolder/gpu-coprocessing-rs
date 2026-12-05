@@ -271,3 +271,144 @@ scratch, improve match length and distance selection, parallelize
 greedy parsing, calibrate CPU/iGPU shared bandwidth and actual CAS
 traffic. The Mesa Rusticl unpatched-libclc warning remains. No Rust
 build or sccache bypass required for these standalone OpenCL tests.
+
+## 2026-12-05 — resident BLAKE3, streaming tree state, scratch reuse and CAS serialization
+
+This pass moves additional work off the host without introducing another
+input transfer. Research only; production Rust dispatcher integration
+is a separate step. Same SHA-256 verified 33-file toolchain corpus,
+25,165,824 B, 113 independent 256 KiB frames. Native event timings are
+collected after normal completion; timings include Python host staging
+and result copies where indicated. Independent validation uses libzstd,
+the Python blake3 1.0.11 extension and a strict parser of the canonical
+SC-CAS-ZSTD-0002 format, inspected on sccache main. No disk or network
+I/O in timed intervals. Fleet load and GPU clocks vary.
+
+### Resident hash
+
+OpenCL unkeyed BLAKE3 implementation: one lane per 1 KiB chunk,
+standard seven-round compression, adjacent left-balanced subtree
+reduction. Fused 128-lane frame kernel keeps the intermediate 256 CVs
+in 8 KiB local memory. Object roots are reduced separately; global
+chunk offsets are carried as 64-bit counters, not reset per frame.
+Digest correctness checked across empty input, 64-byte block and 1 KiB
+chunk boundaries, partial frames, and non-power-of-two multi-frame
+objects. Both split and fused kernels checked against reference.
+
+Seven alternating rounds (hash-fused.csv):
+
+| Mode | Wall ms | Process CPU ms |
+|---|---:|---:|
+| CPU BLAKE3 | 7.111 | 7.060 |
+| GPU split, resident | 3.597 | 0.568 |
+| GPU fused 64 lanes, resident | 2.612 | 0.400 |
+| GPU fused 128 lanes, resident | 2.454 | 0.506 |
+| GPU fused 256 lanes, resident | 3.035 | 0.438 |
+| GPU split including upload | 20.345 | 13.670 |
+| Encode | 132.150 | 18.644 |
+| Encode + CPU hash | 149.639 | 26.199 |
+| Encode + fused GPU hash | 134.512 | 18.678 |
+
+Fused 128-lane resident throughput ~10.25 GB/s, 92.8% less process CPU
+than CPU hash. Encode+fused saves 28.7% CPU and 10.1% wall relative to
+encode+CPU hash in this sweep. Final three-round revalidation after the
+64-bit counter layout change passed; loaded GPU resident fused128 wall
+8.891 ms vs CPU 8.924 ms, CPU 0.516 vs 8.836 ms. Thus no unconditional
+wall speedup; uploading solely for hashing is counterproductive.
+
+hash_stream.py: GPU frontier persists across arbitrary ordered
+interleaved windows. Each active logical object needs 32 chaining
+values (1024 bytes), plus 32-byte digest and host bookkeeping.
+Final-frame update folds the left-balanced tree and sets ROOT exactly
+once. Verified window sizes 1,3,7,16,64, objects through 65 frames plus
+tail (larger than the arena), slot reuse and same-window compression.
+All 15 timed streaming trials verified. Window 64 median GPU native
+hash ~1.8 ms plus ~0.35 ms update; upload and host batching dominate
+the wall time (~27 ms). No separate upload recommended. Prototype
+requires ordered GPU windows, not yet mixed CPU/GPU subtree merging
+or production object lifetime/cancellation handling.
+
+### Memory lifetime reuse
+
+Index and end counters die after candidate lookup; sequence and
+encoded-block storage can therefore occupy the same parent allocation
+using aligned OpenCL sub-buffers. In-order queue supplies lifetime
+ordering, including retirement before reuse. Allocation accounting
+counts parent allocations once, not sub-buffers.
+
+| 64-frame profile | Separate MiB | Aliased MiB | Separate MB/s | Aliased MB/s |
+|---|---:|---:|---:|---:|
+| 16 KiB | 203.08 | 137.08 | 187.24 | 180.97 |
+| 64 KiB | 200.88 | 136.38 | 119.43 | 118.43 |
+
+66/64.5 MiB saved, 3.3/0.8% wall throughput penalty in five rotating
+rounds. All 212 boundary cases and measured frames independently
+verified. Prefer aliasing when arena capacity matters.
+
+### Full physical CAS production
+
+GPU decides whole-frame raw bypass before packing, writes 8-byte
+physical record headers, then measures and serializes object envelopes
+with the exact 32-byte header and no intra-object padding. Object
+output is placed in retired sequence scratch. GPU hash shares the
+resident input. Staged packing uses intermediate word-aligned frame
+records. Direct packing saves another 32 MiB at 128-frame capacity,
+but one workgroup per object iterates frames and has lower packing
+parallelism. Empty objects get a 32-byte envelope and no frame;
+the dummy hash input is excluded from serialization.
+
+Parallel packing variant performs block offset scan then independently
+packs each block with exclusive ownership of output words, including
+straddling headers; no cross-workgroup byte-store races. It reuses
+retired sequence memory for offsets. Native pack time 5.681 -> 1.617
+ms with 16 lanes per entropy block; full throughput 183.18 -> 194.17
+MB/s, CPU 16.47 -> 16.73 ms. Five rotating rounds and all boundary
+cases verified; 4/8/16/32/64 lanes compared.
+
+Heavily loaded seven-round full object sweep (cas-pack-direct-*.csv):
+16 KiB host 415.52 ms wall, 33.38 ms CPU; staged GPU 394.70/20.30 ms,
+direct 413.08/20.82 ms. 64 KiB host 487.81/31.65, staged GPU
+490.04/20.19, direct 490.54/20.36. Direct reduces device reservation
+274.17 -> 241.79 MiB (16 KiB) and 272.76 -> 240.66 MiB (64 KiB).
+Host and GPU paths use same compressor, aliasing and input staging.
+
+Final five-round full object sweep (cas-pack-parallel-*.csv):
+
+| Profile | Mode | Wall ms | Process CPU ms | Native packing ms | Reserved MiB |
+|---|---|---:|---:|---:|---:|
+| 16 KiB | Host pack/hash | 171.65 | 27.91 | 5.46 | 274.17 |
+| 16 KiB | GPU staged | 133.84 | 18.73 | 7.26 | 274.17 |
+| 16 KiB | GPU direct | 144.61 | 18.16 | 17.93 | 241.79 |
+| 16 KiB | GPU parallel | 149.09 | 18.11 | 3.42 | 274.17 |
+| 64 KiB | Host pack/hash | 212.10 | 34.54 | 1.61 | 272.76 |
+| 64 KiB | GPU staged | 222.41 | 17.59 | 3.42 | 272.76 |
+| 64 KiB | GPU direct | 210.83 | 18.51 | 5.31 | 240.66 |
+| 64 KiB | GPU parallel | 197.18 | 18.04 | 2.71 | 272.76 |
+
+Parallel mode reduces process CPU by 35.1%/47.8% and wall by
+13.1%/7.0% relative to host serialization/hash in this sweep. Not a
+universal wall speedup; heavily loaded sweep showed near-neutral
+wall time. All 87 timed full CAS corpus executions across initial,
+direct and final sweeps independently parsed and verified against
+original bytes and BLAKE3; 4 raw/109 compressed frames at 16 KiB,
+3 raw/110 compressed at 64 KiB. 26 boundary objects include empty,
+incompressible and multi-frame tails in final sweeps. Stored size
+~11.868/10.427 MB unchanged aside from nondeterministic index order.
+
+Reproduce:
+
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 hash_probe.py CORPUS --rounds 7
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 hash_stream.py CORPUS --rounds 5
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite alias --rounds 5
+    uv run --no-project --python /usr/bin/python3 compare_ratio.py CORPUS --suite pack --rounds 5
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 cas_probe.py CORPUS --parallel --rounds 5
+    uv run --no-project --with blake3==1.0.11 --python /usr/bin/python3 cas_probe.py CORPUS --parallel --history 65536 --rounds 5
+
+Next: integrate bounded resident hash/pack into a portable Rust
+backend, extend mixed CPU/GPU subtree assembly via BLAKE3 hazmat
+subtree operations, verify against the production Rust CAS reader,
+retain existing validation and cancellation semantics, measure actual
+file/transport traffic; then revisit GPU match length selection and
+bounded portable decode. All current results use Renoir OpenCL; no
+production activation, Rust rebuild or sccache bypass. Mesa warning
+about unpatched libclc persists.

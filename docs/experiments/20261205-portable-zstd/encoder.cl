@@ -663,6 +663,14 @@ __kernel void install_tree(__global const uint *sizes,
 
 // Independent frame sizes in parallel; the serial prefix now walks only
 // frame metadata, rather than every compressed block in the batch.
+inline uint physical_size(uint n,uint zstd){
+#ifdef CAS_OUTPUT
+    return min(n,zstd)+8u;
+#else
+    return zstd;
+#endif
+}
+
 __kernel void measure_frames(__global const uint *sizes,
                              __global const uint *block_sizes,
                              __global uint2 *meta){
@@ -679,7 +687,7 @@ __kernel void measure_frames(__global const uint *sizes,
         if(lane<step)partial[lane]+=partial[lane+step];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if(lane==0)meta[f]=(uint2)(0,partial[0]+(n<256?6u:n<65792?7u:9u));
+    if(lane==0)meta[f]=(uint2)(0,physical_size(n,partial[0]+(n<256?6u:n<65792?7u:9u)));
 }
 __kernel void prefix_frames(__global uint2 *meta,uint count){
     if(get_global_id(0)!=0)return;
@@ -705,16 +713,41 @@ __kernel void layout_frames(__global const uint *sizes,
             uint raw=min(SEG,n-i*SEG),c=block_sizes[f*OUT_BLOCKS+i];
             total+=3+(c?c:raw);
         }
+        total=physical_size(n,total);
         meta[f]=(uint2)(offset,total);
         offset+=(total+3u)&~3u;
     }
 }
 
-__kernel void pack_frames(__global const uchar *input,__global const uint *sizes,
-                          __global const uchar *encoded,__global const uint *block_sizes,
-                          __global uchar *output,__global const uint2 *meta){
-    uint f=get_group_id(0),lane=get_local_id(0),n=sizes[f],base=meta[f].x;
-    __local uint starts[OUT_BLOCKS],lens[OUT_BLOCKS];
+inline void copy_record(__global const uchar *src,__global uchar *output,
+                        uint offset,uint len,uint lane,uint width){
+    __global uchar *dst=output+offset;
+    uint head=min(len,(4u-(offset&3u))&3u),words=(len-head)/4;
+    if(lane==0){
+        for(uint j=0;j<head;j++)dst[j]=src[j];
+        for(uint j=head+words*4;j<len;j++)dst[j]=src[j];
+    }
+    __global uint *word_dst=(__global uint*)(dst+head);
+    for(uint j=lane;j<words;j+=width)word_dst[j]=load4(src,head+j*4);
+}
+inline void pack_frame(__global const uchar *input,__global const uint *sizes,
+                       __global const uchar *encoded,__global const uint *block_sizes,
+                       __global uchar *output,__global const uint2 *meta,
+                       uint f,uint base,uint lane,uint width,
+                       __local uint *starts,__local uint *lens){
+    uint n=sizes[f];
+#ifdef CAS_OUTPUT
+    uint physical=meta[f].y-8u;
+    if(lane==0){
+        putle(output+base,physical|(physical==n?0x80000000u:0u),4);
+        putle(output+base+4u,n,4);
+    }
+    base+=8u;
+    if(physical==n){
+        copy_record(input+f*FRAME,output,base,n,lane,width);
+        return;
+    }
+#endif
     uint blocks=(n+SEG-1)/SEG;
     if(lane==0){
         uint header=n<256?6u:n<65792?7u:9u,total=header;
@@ -733,15 +766,45 @@ __kernel void pack_frames(__global const uchar *input,__global const uint *sizes
     for(uint i=0;i<blocks;i++){
         uint b=f*OUT_BLOCKS+i;
         __global const uchar *src=block_sizes[b]?encoded+b*SLOT:input+f*FRAME+i*SEG;
-        uint offset=base+starts[i]+3,len=lens[i];
-        __global uchar *dst=output+offset;
-        uint head=min(len,(4u-(offset&3u))&3u),words=(len-head)/4;
-        // Only lane zero touches partial destination words and headers.
-        if(lane==0){
-            for(uint j=0;j<head;j++)dst[j]=src[j];
-            for(uint j=head+words*4;j<len;j++)dst[j]=src[j];
-        }
-        __global uint *word_dst=(__global uint*)(dst+head);
-        for(uint j=lane;j<words;j+=get_local_size(0))word_dst[j]=load4(src,head+j*4);
+        copy_record(src,output,base+starts[i]+3,lens[i],lane,width);
     }
 }
+__kernel void pack_frames(__global const uchar *input,__global const uint *sizes,
+                          __global const uchar *encoded,__global const uint *block_sizes,
+                          __global uchar *output,__global const uint2 *meta){
+    uint f=get_group_id(0);
+    __local uint starts[OUT_BLOCKS],lens[OUT_BLOCKS];
+    pack_frame(input,sizes,encoded,block_sizes,output,meta,f,meta[f].x,
+               get_local_id(0),get_local_size(0),starts,lens);
+}
+#ifdef CAS_OUTPUT
+__kernel void pack_complete_objects(__global const uchar *input,__global const uint *sizes,
+                                    __global const uchar *encoded,__global const uint *block_sizes,
+                                    __global uchar *output,__global const uint2 *frame_meta,
+                                    __global const uint2 *objects,__global const uint2 *object_meta){
+    uint o=get_group_id(0),lane=get_local_id(0),width=get_local_size(0);
+    uint2 item=objects[o];uint base=object_meta[o].x;
+    __local uint starts[OUT_BLOCKS],lens[OUT_BLOCKS];
+    if(!lane){
+        __global uint *header=(__global uint*)(output+base);
+        header[0]=0x432d4353u;header[1]=0x5a2d5341u;
+        header[2]=0x2d445453u;header[3]=0x32303030u;
+        ulong logical=0;
+        for(uint f=0;f<item.y;f++)logical+=sizes[item.x+f];
+        header[4]=(uint)logical;header[5]=(uint)(logical>>32);
+        header[6]=FRAME;header[7]=logical?item.y:0u;
+    }
+    uint offset=base+32;
+    for(uint f=0;f<item.y;f++){
+        uint index=item.x+f;
+        if(!sizes[index])continue;
+        pack_frame(input,sizes,encoded,block_sizes,output,frame_meta,index,offset,lane,width,starts,lens);
+        offset+=frame_meta[index].y;
+        // Next frame reuses local offsets; no lane can overwrite them
+        // while another is still consuming the previous frame.
+        barrier(CLK_LOCAL_MEM_FENCE|CLK_GLOBAL_MEM_FENCE);
+    }
+}
+#endif
+
+#include "parallel_pack.cl"
